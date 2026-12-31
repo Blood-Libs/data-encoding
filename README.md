@@ -133,6 +133,27 @@ assert std.bytes.eq(octal.decode("204=====322720==")?.view_of(), "Bit")
   via `Specification.encoding()`; all 18 standard encodings are compile-time `pub const`
   with zero runtime cost.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `data-encoding` 2.12.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`9384933508099721433`), ABBA interleaving, and `5×` liveness gates. Full harness and all 330 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 304-data-encoding Benchmark Workload (RFC 4648 Multi-Codec Encode/Decode + Error Parity)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.494 ms/call | 0.615 ms/call | **Blood 1.24× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1860 KiB | 2448 KiB | -24% |
+| **Native ELF binary** (stripped release) | 205.5 KiB | 380.7 KiB | -46% |
+| **Release build time** (cold) | 1.9s | 3.5s | 1.8× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.572 ms/call | 0.791 ms/call | **Blood 1.38× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 71.9 KiB / **21.5 KiB** | 110.5 KiB / 23.6 KiB | -9% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 49.7 KiB / **18.4 KiB** | 73.3 KiB / 19.3 KiB | -5% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=23 executed=23 passed=23 failed=0 skipped=0 refused=0` (1.30s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.24× faster natively** (`0.494 ms` vs `0.615 ms`) and **Blood is 1.38× faster in WASM32** (-5% `Oz` gz), with `0 unsafe`, `caps: []`, -46% native ELF, and -24% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## Credits & License
 
 - Licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
