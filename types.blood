@@ -1,0 +1,636 @@
+/// Core types, errors, specifications, and `Encoding` representation for `data_encoding`.
+namespace data_encoding
+
+// ---------------------------------------------------------------------------
+// Internal Lookup Sentinels & Flag Bits
+// ---------------------------------------------------------------------------
+
+/// Byte value sentinel for invalid input bytes.
+priv const VAL_INVALID: u8 = 128u8
+/// Byte value sentinel for ignored input bytes (e.g., `\r`, `\n` in MIME).
+priv const VAL_IGNORE: u8 = 129u8
+/// Byte value sentinel for padding bytes (e.g., `'='`).
+priv const VAL_PADDING: u8 = 130u8
+
+/// Flag bit: bit-order is `MostSignificantFirst` (bit 3).
+priv const FLAG_MSB: u8 = 0x08u8
+/// Flag bit: check non-zero trailing bits (bit 4).
+priv const FLAG_CTB: u8 = 0x10u8
+/// Flag bit: encoding has at least one ignored byte (bit 5).
+priv const FLAG_HAS_IGNORE: u8 = 0x20u8
+
+// ---------------------------------------------------------------------------
+// Decoding Errors (`DecodeKind`, `DecodeError`, `DecodePartial`)
+// ---------------------------------------------------------------------------
+
+/// Decoding error kind matching `data-encoding 2.12.0::DecodeKind`.
+@derive(std.Eq, std.Show, Copy)
+pub enum DecodeKind {
+    /// Invalid input length.
+    Length,
+    /// Invalid symbol byte.
+    Symbol,
+    /// Non-zero unused trailing bits.
+    Trailing,
+    /// Invalid padding length.
+    Padding,
+}
+
+/// Human-readable description matching upstream `Display for DecodeKind`.
+pub fn DecodeKind.as_str(k: DecodeKind) -> str {
+    match k {
+        .Length => "invalid length",
+        .Symbol => "invalid symbol",
+        .Trailing => "non-zero trailing bits",
+        .Padding => "invalid padding length",
+    }
+}
+
+/// Decoding error matching `data-encoding 2.12.0::DecodeError`.
+@derive(std.Eq, std.Show, Copy)
+pub struct DecodeError {
+    /// Valid input byte position of the first encountered error.
+    pub position: u64,
+    /// Error classification.
+    pub kind: DecodeKind,
+}
+
+/// Human-readable description matching upstream `Display for DecodeError`.
+pub fn DecodeError.display(e: DecodeError) -> str {
+    "${e.kind.as_str()} at ${e.position}"
+}
+
+/// Decoding error with partial progress matching `data-encoding 2.12.0::DecodePartial`.
+@derive(std.Eq, std.Show, Copy)
+pub struct DecodePartial {
+    /// Number of bytes read from input (`read <= error.position`).
+    pub read: u64,
+    /// Number of bytes written to output (`written <= decode_len(read)`).
+    pub written: u64,
+    /// Underlying decoding error.
+    pub error: DecodeError,
+}
+
+// ---------------------------------------------------------------------------
+// Bit Order & Byte Classification (`BitOrder`, `Character`)
+// ---------------------------------------------------------------------------
+
+/// Order in which bits are read from each byte.
+@derive(std.Eq, std.Show, Copy)
+pub enum BitOrder {
+    /// Most significant bit first (RFC 4648 standard: Hex, Base32, Base64).
+    MostSignificantFirst,
+    /// Least significant bit first (e.g. DNSCurve Base32).
+    LeastSignificantFirst,
+}
+
+/// Interpretation of a byte for decoding purposes (`data-encoding 2.12.0::Character`).
+@derive(std.Eq, std.Show, Copy)
+pub enum Character {
+    /// A valid alphabet symbol with numeric value in `0..(1 << bit_width)`.
+    Symbol { value: u64 },
+    /// The padding character (or a character translated to padding).
+    Padding,
+    /// An ignored character (e.g. line wrap separator bytes).
+    Ignored,
+    /// An unrecognized or non-ASCII byte.
+    Invalid,
+}
+
+/// Returns `.Some(value)` if this character is a symbol, or `.None` otherwise.
+pub fn Character.is_symbol(c: Character) -> Option<u64> {
+    match c {
+        .Symbol { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+/// Returns whether this character is padding.
+pub fn Character.is_padding(c: Character) -> bool {
+    c is .Padding
+}
+
+/// Returns whether this character is ignored during decoding.
+pub fn Character.is_ignored(c: Character) -> bool {
+    c is .Ignored
+}
+
+/// Returns whether this character is invalid.
+pub fn Character.is_invalid(c: Character) -> bool {
+    c is .Invalid
+}
+
+// ---------------------------------------------------------------------------
+// Specification & SpecificationError
+// ---------------------------------------------------------------------------
+
+/// Errors produced when validating a [[Specification]] (`data-encoding 2.12.0::SpecificationError`).
+@derive(std.Eq, std.Show, Copy)
+pub enum SpecificationError {
+    /// Symbol count is not one of 2, 4, 8, 16, 32, or 64.
+    BadSize,
+    /// A symbol, padding, ignore, wrap separator, or translate character is non-ASCII (`>= 128`).
+    NotAscii,
+    /// A byte was assigned conflicting semantics.
+    Duplicate { byte: u8 },
+    /// Padding was specified for a bit-width that divides 8 (1, 2, or 4).
+    ExtraPadding,
+    /// Wrap width or separator byte length is `>= 256`.
+    WrapLength,
+    /// Wrap width is not a multiple of the encoding's decoded block size (`multiple`).
+    WrapWidth { multiple: u8 },
+    /// `translate.from` and `translate.to` have different byte lengths.
+    FromTo,
+    /// A `translate.to` byte has no assigned semantics (symbol, padding, or ignored).
+    Undefined { byte: u8 },
+}
+
+/// Short description matching upstream `SpecificationError`.
+pub fn SpecificationError.description(e: SpecificationError) -> str {
+    match e {
+        .BadSize => "invalid number of symbols",
+        .NotAscii => "non-ascii character",
+        .Duplicate { .. } => "conflicting definitions",
+        .ExtraPadding => "unnecessary padding",
+        .WrapLength => "invalid wrap width or separator length",
+        .WrapWidth { multiple } => "wrap width not a multiple of $multiple",
+        .FromTo => "translate from/to length mismatch",
+        .Undefined { .. } => "undefined character",
+    }
+}
+
+/// Character translation table applied during decoding (`from[i] -> to[i]`).
+@derive(std.Eq, std.Show)
+pub struct Translate {
+    /// Characters to translate from.
+    pub from: str,
+    /// Target characters to translate to.
+    pub to: str,
+}
+
+/// Creates an empty translation specification.
+pub fn Translate.new() -> Translate {
+    Translate { from: "", to: "" }
+}
+
+impl std.Default for Translate {
+    fn default() -> Self {
+        Translate.new()
+    }
+}
+
+/// Output wrapping configuration applied during encoding.
+@derive(std.Eq, std.Show)
+pub struct Wrap {
+    /// Wrapping column width (`0` disables wrapping).
+    pub width: u64,
+    /// Separator emitted after each wrapped line (`""` disables wrapping).
+    pub separator: str,
+}
+
+/// Creates a disabled wrapping specification.
+pub fn Wrap.new() -> Wrap {
+    Wrap { width: 0u64, separator: "" }
+}
+
+impl std.Default for Wrap {
+    fn default() -> Self {
+        Wrap.new()
+    }
+}
+
+/// Custom base-conversion specification (`data-encoding 2.12.0::Specification`).
+@derive(std.Eq, std.Show)
+pub struct Specification {
+    /// ASCII alphabet symbols (length must be 2, 4, 8, 16, 32, or 64; all unique).
+    pub symbols: str,
+    /// Order in which bits are read from bytes (default: `MostSignificantFirst`).
+    pub bit_order: BitOrder,
+    /// Whether non-zero unused trailing bits are rejected (default: `true`).
+    pub check_trailing_bits: bool,
+    /// Optional ASCII padding byte (default: `.None`; only allowed for bit-widths 3, 5, 6).
+    pub padding: Option<u8>,
+    /// ASCII bytes ignored when decoding (default: `""`).
+    pub ignore: str,
+    /// Output line wrapping configuration (default: disabled).
+    pub wrap: Wrap,
+    /// Input character translation table for decoding (default: empty).
+    pub translate: Translate,
+}
+
+/// Returns a default empty [[Specification]].
+pub fn Specification.new() -> Specification {
+    Specification {
+        symbols: "",
+        bit_order: .MostSignificantFirst,
+        check_trailing_bits: true,
+        padding: .None,
+        ignore: "",
+        wrap: Wrap.new(),
+        translate: Translate.new(),
+    }
+}
+
+impl std.Default for Specification {
+    fn default() -> Self {
+        Specification.new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Custom & Builtin Encoding Representation
+// ---------------------------------------------------------------------------
+
+/// Heap-boxed backing storage for custom `Specification`-built encodings.
+/// Never allocated by built-in `const` encodings or during `encode_mut`/`decode_mut`.
+priv struct CustomEncoding {
+    priv symbols: [u8; 64],
+    priv values: [u8; 256],
+    priv padding: u8,
+    priv flags: u8,
+    priv wrap_width: u8,
+    priv wrap_sep_len: u8,
+    priv wrap_sep: [u8; 255],
+}
+
+/// Tagged representation keeping built-in `const` `Encoding` values 16 bytes and
+/// zero-allocation while allowing arbitrary custom `Specification` encodings.
+priv enum EncodingRepr {
+    Builtin { id: u8 },
+    Custom { data: Box<CustomEncoding> },
+}
+
+/// Base-conversion encoding supporting RFC 4648 built-ins and custom `Specification`s.
+pub struct Encoding {
+    priv repr: EncodingRepr,
+}
+
+/// Helper: input block byte count for bit-width `bit` (`1..=6`).
+@inline(always)
+priv fn enc_block_len(bit: u64) -> u64 {
+    match bit {
+        1u64 => 1u64,
+        2u64 => 1u64,
+        4u64 => 1u64,
+        3u64 => 3u64,
+        6u64 => 3u64,
+        5u64 => 5u64,
+        _ => 1u64,
+    }
+}
+
+/// Helper: encoded block symbol count for bit-width `bit` (`1..=6`).
+@inline(always)
+priv fn dec_block_len(bit: u64) -> u64 {
+    match bit {
+        1u64 => 8u64,
+        2u64 => 4u64,
+        3u64 => 8u64,
+        4u64 => 2u64,
+        5u64 => 8u64,
+        6u64 => 4u64,
+        _ => 4u64,
+    }
+}
+
+/// Assigns `val` to `values[byte]`, matching upstream `Specification::encoding` semantics.
+priv fn spec_set_val(mut values: [u8; 256], byte: u8, val: u8) fails { SpecificationError } {
+    if byte >= 128u8 {
+        fail .NotAscii
+    }
+    let idx: u64 = byte.to_u64()
+    if values[idx] == val {
+        return ()
+    }
+    if values[idx] != VAL_INVALID {
+        fail .Duplicate { byte }
+    }
+    values[idx] = val
+}
+
+/// Returns whether two encodings have identical canonical tables and flags.
+priv fn custom_matches_builtin(c: CustomEncoding, id: u8) -> bool {
+    if c.flags != BUILTIN_FLAGS[id.to_u64()]
+        || c.padding != BUILTIN_PAD[id.to_u64()]
+        || c.wrap_width != BUILTIN_WRAP_WIDTH[id.to_u64()]
+        || c.wrap_sep_len != BUILTIN_WRAP_SEP_LEN[id.to_u64()]
+    {
+        return false
+    }
+    if c.wrap_sep_len > 0u8 {
+        // Built-ins only ever wrap with "\r\n" (2 bytes)
+        if c.wrap_sep_len != 2u8 || c.wrap_sep[0u64] != 13u8 || c.wrap_sep[1u64] != 10u8 {
+            return false
+        }
+    }
+    let bit: u64 = (c.flags & 0x07u8).to_u64()
+    let sym_n: u64 = 1u64 << bit
+    let sym_off: u64 = BUILTIN_SYM_OFF[id.to_u64()]
+    let i: u64 = 0u64
+    while i < sym_n {
+        if c.symbols[i] != BUILTIN_SYMS[sym_off + i] {
+            return false
+        }
+        i += 1u64
+    }
+    let val_off: u64 = BUILTIN_VAL_OFF[id.to_u64()]
+    let j: u64 = 0u64
+    while j < 128u64 {
+        if c.values[j] != BUILTIN_VALS[val_off + j] {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+/// Validates and builds an [[Encoding]] from `self` (`data-encoding 2.12.0::Specification::encoding`).
+pub fn Specification.encoding(spec: Specification) -> Encoding fails { SpecificationError } {
+    let syms: [u8] = spec.symbols
+    let bit: u8 = match syms.len() {
+        2u64 => 1u8,
+        4u64 => 2u8,
+        8u64 => 3u8,
+        16u64 => 4u8,
+        32u64 => 5u8,
+        64u64 => 6u8,
+        _ => fail .BadSize,
+    }
+
+    let values: [u8; 256] = [VAL_INVALID; 256]
+    let v: u64 = 0u64
+    while v < syms.len() {
+        spec_set_val(mut values, syms[v], v.to_u8())?
+        v += 1u64
+    }
+
+    let msb: bool = spec.bit_order == .MostSignificantFirst
+    let ctb: bool = spec.check_trailing_bits || (8u8 % bit == 0u8)
+
+    let pad_byte: u8 = match spec.padding {
+        .None => VAL_INVALID,
+        .Some(p) => {
+            if 8u8 % bit == 0u8 {
+                fail .ExtraPadding
+            }
+            if p >= 128u8 {
+                fail .NotAscii
+            }
+            spec_set_val(mut values, p, VAL_PADDING)?
+            p
+        },
+    }
+
+    let ign: [u8] = spec.ignore
+    let ii: u64 = 0u64
+    while ii < ign.len() {
+        spec_set_val(mut values, ign[ii], VAL_IGNORE)?
+        ii += 1u64
+    }
+
+    let wrap_width: u8 = 0u8
+    let wrap_sep_len: u8 = 0u8
+    let wrap_sep: [u8; 255] = [0u8; 255]
+    let sep_bytes: [u8] = spec.wrap.separator
+    if !sep_bytes.is_empty() && spec.wrap.width != 0u64 {
+        if spec.wrap.width >= 256u64 || sep_bytes.len() >= 256u64 {
+            fail .WrapLength
+        }
+        let col: u8 = spec.wrap.width.to_u8()
+        let d: u8 = dec_block_len(bit.to_u64()).to_u8()
+        if col % d != 0u8 {
+            fail .WrapWidth { multiple: d }
+        }
+        let si: u64 = 0u64
+        while si < sep_bytes.len() {
+            spec_set_val(mut values, sep_bytes[si], VAL_IGNORE)?
+            wrap_sep[si] = sep_bytes[si]
+            si += 1u64
+        }
+        wrap_width = col
+        wrap_sep_len = sep_bytes.len().to_u8()
+    }
+
+    let from: [u8] = spec.translate.from
+    let to: [u8] = spec.translate.to
+    if from.len() != to.len() {
+        fail .FromTo
+    }
+    let ti: u64 = 0u64
+    while ti < from.len() {
+        if to[ti] >= 128u8 {
+            fail .NotAscii
+        }
+        let tv: u8 = values[to[ti].to_u64()]
+        if tv == VAL_INVALID {
+            fail .Undefined { byte: to[ti] }
+        }
+        spec_set_val(mut values, from[ti], tv)?
+        ti += 1u64
+    }
+
+    let has_ignore: bool = false
+    let hi: u64 = 0u64
+    while hi < 128u64 {
+        if values[hi] == VAL_IGNORE {
+            has_ignore = true
+            break
+        }
+        hi += 1u64
+    }
+
+    let flags: u8 = bit
+        | (if msb { FLAG_MSB } else { 0u8 })
+        | (if ctb { FLAG_CTB } else { 0u8 })
+        | (if has_ignore { FLAG_HAS_IGNORE } else { 0u8 })
+
+    let sym_arr: [u8; 64] = [0u8; 64]
+    let k: u64 = 0u64
+    while k < syms.len() {
+        sym_arr[k] = syms[k]
+        k += 1u64
+    }
+
+    let custom: CustomEncoding = CustomEncoding {
+        symbols: sym_arr,
+        values,
+        padding: pad_byte,
+        flags,
+        wrap_width,
+        wrap_sep_len,
+        wrap_sep,
+    }
+
+    // If this Specification matches one of the 18 built-in encodings, return the
+    // canonical zero-alloc Builtin handle so it inherits all SIMD fast paths.
+    let bid: u8 = 1u8
+    while bid <= BUILTIN_COUNT {
+        if custom_matches_builtin(custom, bid) {
+            return Encoding { repr: .Builtin { id: bid } }
+        }
+        bid += 1u8
+    }
+
+    Encoding { repr: .Custom { data: Box.new(move custom) } }
+}
+
+impl std.Eq for Encoding {
+    fn eq(lhs: Encoding, rhs: Encoding) -> bool {
+        match lhs.repr {
+            .Builtin { id: a } => match rhs.repr {
+                .Builtin { id: b } => a == b,
+                .Custom { data: b } => custom_matches_builtin(b.get(), a),
+            },
+            .Custom { data: a } => match rhs.repr {
+                .Builtin { id: b } => custom_matches_builtin(a.get(), b),
+                .Custom { data: b } => {
+                    let ca: view CustomEncoding = a.get()
+                    let cb: view CustomEncoding = b.get()
+                    if ca.flags != cb.flags
+                        || ca.padding != cb.padding
+                        || ca.wrap_width != cb.wrap_width
+                        || ca.wrap_sep_len != cb.wrap_sep_len
+                    {
+                        return false
+                    }
+                    let slen: u64 = ca.wrap_sep_len.to_u64()
+                    let si: u64 = 0u64
+                    while si < slen {
+                        if ca.wrap_sep[si] != cb.wrap_sep[si] {
+                            return false
+                        }
+                        si += 1u64
+                    }
+                    let sym_n: u64 = 1u64 << (ca.flags & 0x07u8).to_u64()
+                    let i: u64 = 0u64
+                    while i < sym_n {
+                        if ca.symbols[i] != cb.symbols[i] {
+                            return false
+                        }
+                        i += 1u64
+                    }
+                    let j: u64 = 0u64
+                    while j < 128u64 {
+                        if ca.values[j] != cb.values[j] {
+                            return false
+                        }
+                        j += 1u64
+                    }
+                    true
+                },
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Encoding Accessors
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn enc_flags_byte(enc: Encoding) -> u8 {
+    match enc.repr {
+        .Builtin { id } => BUILTIN_FLAGS[id.to_u64()],
+        .Custom { data } => data.get().flags,
+    }
+}
+
+@inline(always)
+priv fn enc_bit(enc: Encoding) -> u64 {
+    (enc_flags_byte(enc) & 0x07u8).to_u64()
+}
+
+@inline(always)
+priv fn enc_msb(enc: Encoding) -> bool {
+    (enc_flags_byte(enc) & FLAG_MSB) != 0u8
+}
+
+@inline(always)
+priv fn enc_ctb(enc: Encoding) -> bool {
+    (enc_flags_byte(enc) & FLAG_CTB) != 0u8
+}
+
+@inline(always)
+priv fn enc_has_ignore(enc: Encoding) -> bool {
+    (enc_flags_byte(enc) & FLAG_HAS_IGNORE) != 0u8
+}
+
+@inline(always)
+priv fn enc_pad_byte(enc: Encoding) -> u8 {
+    match enc.repr {
+        .Builtin { id } => BUILTIN_PAD[id.to_u64()],
+        .Custom { data } => data.get().padding,
+    }
+}
+
+@inline(always)
+priv fn enc_has_pad(enc: Encoding) -> bool {
+    enc_pad_byte(enc) < 128u8
+}
+
+@inline(always)
+priv fn enc_wrap_width(enc: Encoding) -> u64 {
+    match enc.repr {
+        .Builtin { id } => BUILTIN_WRAP_WIDTH[id.to_u64()].to_u64(),
+        .Custom { data } => data.get().wrap_width.to_u64(),
+    }
+}
+
+@inline(always)
+priv fn enc_wrap_sep_len(enc: Encoding) -> u64 {
+    match enc.repr {
+        .Builtin { id } => BUILTIN_WRAP_SEP_LEN[id.to_u64()].to_u64(),
+        .Custom { data } => data.get().wrap_sep_len.to_u64(),
+    }
+}
+
+@inline(always)
+priv fn enc_sym_at(enc: Encoding, idx: u64) -> u8 {
+    match enc.repr {
+        .Builtin { id } => BUILTIN_SYMS[BUILTIN_SYM_OFF[id.to_u64()] + idx],
+        .Custom { data } => data.get().symbols[idx],
+    }
+}
+
+@inline(always)
+priv fn enc_val_at(enc: Encoding, byte: u8) -> u8 {
+    match enc.repr {
+        .Builtin { id } => BUILTIN_VALS[BUILTIN_VAL_OFF[id.to_u64()] + byte.to_u64()],
+        .Custom { data } => data.get().values[byte.to_u64()],
+    }
+}
+
+@inline(always)
+priv fn enc_wrap_sep_byte(enc: Encoding, idx: u64) -> u8 {
+    match enc.repr {
+        .Builtin { .. } => if idx == 0u64 { 13u8 } else { 10u8 },
+        .Custom { data } => data.get().wrap_sep[idx],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Encoder (`data-encoding 2.12.0::Encoder`)
+// ---------------------------------------------------------------------------
+
+/// Streaming encoder that buffers incomplete input blocks so fragmented inputs
+/// produce the exact same output as encoding their concatenation (no premature
+/// padding or line wraps between fragments).
+pub struct Encoder {
+    priv encoding: Encoding,
+    priv buffer: [u8; 255],
+    priv length: u8,
+}
+
+/// Creates a new streaming [[Encoder]] for `encoding`.
+pub fn Encoder.new(encoding: Encoding) -> Encoder {
+    Encoder {
+        encoding: encoding.clone(),
+        buffer: [0u8; 255],
+        length: 0u8,
+    }
+}
+
+/// Creates a new streaming [[Encoder]] for `enc`.
+pub fn Encoding.new_encoder(enc: Encoding) -> Encoder {
+    Encoder.new(enc)
+}

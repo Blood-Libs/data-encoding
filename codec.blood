@@ -1,0 +1,862 @@
+/// General bit-width 1..=6 codec engine, SIMD fast-path dispatch, `Encoding` public API,
+/// and streaming `Encoder` methods with 100% `data-encoding 2.12.0` parity.
+namespace data_encoding
+
+// ---------------------------------------------------------------------------
+// Arithmetic & Block Helpers (Exact Upstream Formulas)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn div_ceil(x: u64, m: u64) -> u64 {
+    (x + m - 1u64) / m
+}
+
+@inline(always)
+priv fn floor_mult(x: u64, m: u64) -> u64 {
+    (x / m) * m
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bit_order_idx(msb: bool, n: u64, i: u64) -> u64 {
+    if msb { n - 1u64 - i } else { i }
+}
+
+@inline(always)
+priv fn encode_base_len_raw(bit: u64, len: u64) -> u64 {
+    div_ceil(8u64 * len, bit)
+}
+
+@inline(always)
+priv fn encode_pad_len_raw(bit: u64, has_pad: bool, len: u64) -> u64 {
+    if has_pad {
+        div_ceil(len, enc_block_len(bit)) * dec_block_len(bit)
+    } else {
+        encode_base_len_raw(bit, len)
+    }
+}
+
+/// Returns `(longest_valid_input_len, max_decoded_output_len)` matching upstream `decode_wrap_len`.
+@inline(always)
+priv fn decode_wrap_len_raw(bit: u64, has_pad: bool, len: u64) -> (u64, u64) {
+    if has_pad {
+        let d: u64 = dec_block_len(bit)
+        let e: u64 = enc_block_len(bit)
+        let blocks: u64 = len / d
+        (blocks * d, blocks * e)
+    } else {
+        let prod: u64 = bit * len
+        let trail: u64 = prod % 8u64
+        (len - (trail / bit), prod / 8u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// General Bit-Width 1..=6 Engine (100% Exact `data-encoding 2.12.0` Semantics)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn encode_block_general(enc: Encoding, bit: u64, msb: bool, input: [u8], mut output: [u8]) {
+    let eb: u64 = enc_block_len(bit)
+    let db: u64 = dec_block_len(bit)
+    let mask: u64 = (1u64 << bit) - 1u64
+    let x: u64 = 0u64
+    let i: u64 = 0u64
+    let ilen: u64 = input.len()
+    while i < ilen {
+        x = x | (input[i].to_u64() << (8u64 * bit_order_idx(msb, eb, i)))
+        i += 1u64
+    }
+    let olen: u64 = output.len()
+    let j: u64 = 0u64
+    while j < olen {
+        let y: u64 = (x >> (bit * bit_order_idx(msb, db, j))) & mask
+        output[j] = enc_sym_at(enc, y)
+        j += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn encode_base_general(enc: Encoding, bit: u64, msb: bool, input: [u8], mut output: [u8]) {
+    let eb: u64 = enc_block_len(bit)
+    let db: u64 = dec_block_len(bit)
+    let ilen: u64 = input.len()
+    let n: u64 = ilen / eb
+    let i: u64 = 0u64
+    while i < n {
+        let si: u64 = i * eb
+        let di: u64 = i * db
+        encode_block_general(enc, bit, msb, input[si..si + eb], mut output[di..di + db])
+        i += 1u64
+    }
+    let rem_si: u64 = n * eb
+    let out_len: u64 = output.len()
+    if rem_si < ilen {
+        encode_block_general(enc, bit, msb, input[rem_si..ilen], mut output[n * db..out_len])
+    }
+}
+
+@overflow(wrap)
+priv fn encode_pad_general(enc: Encoding, bit: u64, msb: bool, pad_byte: u8, input: [u8], mut output: [u8]) {
+    if pad_byte >= 128u8 {
+        encode_base_general(enc, bit, msb, input, mut output)
+        return ()
+    }
+    let olen: u64 = encode_base_len_raw(bit, input.len())
+    encode_base_general(enc, bit, msb, input, mut output[0u64..olen])
+    let i: u64 = olen
+    let total: u64 = output.len()
+    while i < total {
+        output[i] = pad_byte
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn write_wrap_sep(enc: Encoding, mut output: [u8], at: u64, sep_len: u64) {
+    let k: u64 = 0u64
+    while k < sep_len {
+        output[at + k] = enc_wrap_sep_byte(enc, k)
+        k += 1u64
+    }
+}
+
+/// General encoder supporting any `bit` (`1..=6`), `MSB`/`LSB`, padding, and line wrapping.
+/// Exposed internally (`priv`) for cross-checking SIMD fast paths in tests.
+@overflow(wrap)
+priv fn encode_mut_general(enc: Encoding, input: [u8], mut output: [u8]) {
+    let bit: u64 = enc_bit(enc)
+    let msb: bool = enc_msb(enc)
+    let pad_byte: u8 = enc_pad_byte(enc)
+    let sep_len: u64 = enc_wrap_sep_len(enc)
+    if sep_len == 0u64 {
+        encode_pad_general(enc, bit, msb, pad_byte, input, mut output)
+        return ()
+    }
+    let col_chars: u64 = enc_wrap_width(enc)
+    let db: u64 = dec_block_len(bit)
+    let eb: u64 = enc_block_len(bit)
+    let col_blocks: u64 = col_chars / db
+    let line_in: u64 = col_blocks * eb
+    let line_out: u64 = col_chars + sep_len
+    let ilen: u64 = input.len()
+    let n: u64 = ilen / line_in
+    let i: u64 = 0u64
+    while i < n {
+        let si: u64 = i * line_in
+        let di: u64 = i * line_out
+        encode_base_general(enc, bit, msb, input[si..si + line_in], mut output[di..di + col_chars])
+        write_wrap_sep(enc, mut output, di + col_chars, sep_len)
+        i += 1u64
+    }
+    let rem_si: u64 = n * line_in
+    if ilen > rem_si {
+        let di: u64 = n * line_out
+        let pad_len: u64 = encode_pad_len_raw(bit, pad_byte < 128u8, ilen - rem_si)
+        encode_pad_general(enc, bit, msb, pad_byte, input[rem_si..ilen], mut output[di..di + pad_len])
+        write_wrap_sep(enc, mut output, di + pad_len, sep_len)
+    }
+}
+
+/// Decodes a single block (`input.len() <= dec(bit)`). Returns `input.len()` on success,
+/// or the local offset (`< input.len()`) of the first non-symbol byte without modifying `output`.
+@overflow(wrap)
+priv fn decode_block_general(
+    enc: Encoding,
+    bit: u64,
+    msb: bool,
+    input: [u8],
+    mut output: [u8],
+) -> u64 {
+    let eb: u64 = enc_block_len(bit)
+    let db: u64 = dec_block_len(bit)
+    let limit: u8 = (1u64 << bit).to_u8()
+    let x: u64 = 0u64
+    let ilen: u64 = input.len()
+    let j: u64 = 0u64
+    while j < ilen {
+        let y: u8 = enc_val_at(enc, input[j])
+        if y >= limit {
+            return j
+        }
+        x = x | (y.to_u64() << (bit * bit_order_idx(msb, db, j)))
+        j += 1u64
+    }
+    let olen: u64 = output.len()
+    let k: u64 = 0u64
+    while k < olen {
+        output[k] = ((x >> (8u64 * bit_order_idx(msb, eb, k))) & 0xFFu64).to_u8()
+        k += 1u64
+    }
+    ilen
+}
+
+@overflow(wrap)
+priv fn check_trail_general(enc: Encoding, bit: u64, msb: bool, ctb: bool, input: [u8]) -> bool {
+    if (8u64 % bit) == 0u64 || !ctb {
+        return true
+    }
+    let trail: u64 = (bit * input.len()) % 8u64
+    if trail == 0u64 {
+        return true
+    }
+    let mask: u8 = ((1u64 << trail) - 1u64).to_u8()
+    if !msb {
+        mask = mask << (bit - trail).to_u8()
+    }
+    (enc_val_at(enc, input[input.len() - 1u64]) & mask) == 0u8
+}
+
+@overflow(wrap)
+priv fn decode_base_general(
+    enc: Encoding,
+    bit: u64,
+    msb: bool,
+    ctb: bool,
+    input: [u8],
+    mut output: [u8],
+) -> u64 fails { DecodePartial } {
+    let eb: u64 = enc_block_len(bit)
+    let db: u64 = dec_block_len(bit)
+    let ilen: u64 = input.len()
+    let n: u64 = ilen / db
+    let i: u64 = 0u64
+    while i < n {
+        let si: u64 = i * db
+        let di: u64 = i * eb
+        let bad: u64 = decode_block_general(enc, bit, msb, input[si..si + db], mut output[di..di + eb])
+        if bad < db {
+            let pos: u64 = si + bad
+            fail DecodePartial {
+                read: (pos / db) * db,
+                written: (pos / db) * eb,
+                error: DecodeError { position: pos, kind: .Symbol },
+            }
+        }
+        i += 1u64
+    }
+    let rem_si: u64 = n * db
+    let rem_di: u64 = n * eb
+    let out_len: u64 = output.len()
+    if rem_si < ilen {
+        let rem_len: u64 = ilen - rem_si
+        let bad: u64 = decode_block_general(enc, bit, msb, input[rem_si..ilen], mut output[rem_di..out_len])
+        if bad < rem_len {
+            let pos: u64 = rem_si + bad
+            fail DecodePartial {
+                read: (pos / db) * db,
+                written: (pos / db) * eb,
+                error: DecodeError { position: pos, kind: .Symbol },
+            }
+        }
+    }
+    if !check_trail_general(enc, bit, msb, ctb, input) {
+        let pos: u64 = ilen - 1u64
+        fail DecodePartial {
+            read: (pos / db) * db,
+            written: (pos / db) * eb,
+            error: DecodeError { position: pos, kind: .Trailing },
+        }
+    }
+    output.len()
+}
+
+@overflow(wrap)
+priv fn decode_pad_general(
+    enc: Encoding,
+    bit: u64,
+    msb: bool,
+    ctb: bool,
+    has_pad: bool,
+    input: [u8],
+    mut output: [u8],
+) -> u64 fails { DecodePartial } {
+    if !has_pad {
+        return decode_base_general(enc, bit, msb, ctb, input, mut output)?
+    }
+    let eb: u64 = enc_block_len(bit)
+    let db: u64 = dec_block_len(bit)
+    let ilen: u64 = input.len()
+    let inpos: u64 = 0u64
+    let outpos: u64 = 0u64
+    let outend: u64 = output.len()
+    while inpos < ilen {
+        let r: Result<u64, DecodePartial> = try decode_base_general(
+            enc, bit, msb, ctb, input[inpos..ilen], mut output[outpos..outend],
+        )
+        match r {
+            .Ok(written) => {
+                outpos += written
+                break
+            },
+            .Err(partial) => {
+                inpos += partial.read
+                outpos += partial.written
+            },
+        }
+        // check_pad on `input[inpos..inpos + db]`
+        let count: u64 = 0u64
+        while count < db && enc_val_at(enc, input[inpos + db - 1u64 - count]) == VAL_PADDING {
+            count += 1u64
+        }
+        let blk_inlen: u64 = db - count
+        if blk_inlen == 0u64 || ((bit * blk_inlen) % 8u64) >= bit {
+            fail DecodePartial {
+                read: inpos,
+                written: outpos,
+                error: DecodeError { position: inpos + blk_inlen, kind: .Padding },
+            }
+        }
+        let (_, blk_outlen): (u64, u64) = decode_wrap_len_raw(bit, false, blk_inlen)
+        let br: Result<u64, DecodePartial> = try decode_base_general(
+            enc, bit, msb, ctb,
+            input[inpos..inpos + blk_inlen],
+            mut output[outpos..outpos + blk_outlen],
+        )
+        match br {
+            .Ok(_) => {
+                inpos += db
+                outpos += blk_outlen
+                outend -= eb - blk_outlen
+            },
+            .Err(partial) => {
+                fail DecodePartial {
+                    read: inpos,
+                    written: outpos,
+                    error: DecodeError { position: inpos + partial.error.position, kind: partial.error.kind },
+                }
+            },
+        }
+    }
+    outend
+}
+
+@inline(always)
+priv fn skip_ignore_general(enc: Encoding, input: [u8], start: u64) -> u64 {
+    let pos: u64 = start
+    let n: u64 = input.len()
+    while pos < n && enc_val_at(enc, input[pos]) == VAL_IGNORE {
+        pos += 1u64
+    }
+    pos
+}
+
+@overflow(wrap)
+priv fn decode_wrap_block_general(
+    enc: Encoding,
+    bit: u64,
+    msb: bool,
+    ctb: bool,
+    has_pad: bool,
+    input: [u8],
+    mut output: [u8],
+) -> (u64, u64) fails { DecodeError } {
+    let db: u64 = dec_block_len(bit)
+    let buf: [u8; 8] = [0u8; 8]
+    let shift: [u64; 8] = [0u64; 8]
+    let bufpos: u64 = 0u64
+    let inpos: u64 = 0u64
+    let n: u64 = input.len()
+    while bufpos < db {
+        inpos = skip_ignore_general(enc, input, inpos)
+        if inpos == n {
+            break
+        }
+        shift[bufpos] = inpos
+        buf[bufpos] = input[inpos]
+        bufpos += 1u64
+        inpos += 1u64
+    }
+    let (valid_len, olen): (u64, u64) = decode_wrap_len_raw(bit, has_pad, bufpos)
+    if valid_len != bufpos {
+        fail DecodeError { position: shift[valid_len], kind: .Length }
+    }
+    let r: Result<u64, DecodePartial> = try decode_pad_general(
+        enc, bit, msb, ctb, has_pad, buf[0u64..bufpos], mut output[0u64..olen],
+    )
+    match r {
+        .Ok(written) => (inpos, written),
+        .Err(partial) => {
+            fail DecodeError { position: shift[partial.error.position], kind: partial.error.kind }
+        },
+    }
+}
+
+/// General decoder resuming from `(inpos0, outpos0)` for encodings with ignored bytes.
+@overflow(wrap)
+priv fn decode_wrap_general_from(
+    enc: Encoding,
+    bit: u64,
+    msb: bool,
+    ctb: bool,
+    has_pad: bool,
+    input: [u8],
+    mut output: [u8],
+    inpos0: u64,
+    outpos0: u64,
+) -> u64 fails { DecodePartial } {
+    let ilen_total: u64 = input.len()
+    let inpos: u64 = inpos0
+    let outpos: u64 = outpos0
+    while inpos < ilen_total {
+        let (inlen, outlen): (u64, u64) = decode_wrap_len_raw(bit, has_pad, ilen_total - inpos)
+        let r: Result<u64, DecodePartial> = try decode_pad_general(
+            enc, bit, msb, ctb, has_pad,
+            input[inpos..inpos + inlen],
+            mut output[outpos..outpos + outlen],
+        )
+        match r {
+            .Ok(written) => {
+                inpos += inlen
+                outpos += written
+                break
+            },
+            .Err(partial) => {
+                inpos += partial.read
+                outpos += partial.written
+            },
+        }
+        let out_total: u64 = output.len()
+        let br: Result<(u64, u64), DecodeError> = try decode_wrap_block_general(
+            enc, bit, msb, ctb, has_pad,
+            input[inpos..ilen_total],
+            mut output[outpos..out_total],
+        )
+        match br {
+            .Ok((ipos, opos)) => {
+                inpos += ipos
+                outpos += opos
+            },
+            .Err(err) => {
+                fail DecodePartial {
+                    read: inpos,
+                    written: outpos,
+                    error: DecodeError { position: inpos + err.position, kind: err.kind },
+                }
+            },
+        }
+    }
+    let final_in: u64 = skip_ignore_general(enc, input, inpos)
+    if final_in == ilen_total {
+        outpos
+    } else {
+        fail DecodePartial {
+            read: final_in,
+            written: outpos,
+            error: DecodeError { position: final_in, kind: .Length },
+        }
+    }
+}
+
+/// Pure general decoder supporting every bit-width 1..=6, MSB/LSB, padding, ignore, translate.
+/// Exposed internally (`priv`) for cross-checking SIMD fast paths in tests.
+@overflow(wrap)
+priv fn decode_mut_general(enc: Encoding, input: [u8], mut output: [u8]) -> u64 fails { DecodePartial } {
+    let bit: u64 = enc_bit(enc)
+    let msb: bool = enc_msb(enc)
+    let ctb: bool = enc_ctb(enc)
+    let has_pad: bool = enc_has_pad(enc)
+    if !enc_has_ignore(enc) {
+        decode_pad_general(enc, bit, msb, ctb, has_pad, input, mut output)?
+    } else {
+        decode_wrap_general_from(enc, bit, msb, ctb, has_pad, input, mut output, 0u64, 0u64)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public `Encoding` API (100% Parity with `data-encoding 2.12.0`)
+// ---------------------------------------------------------------------------
+
+/// Returns the encoded byte length for an input of `len` bytes.
+/// Traps if `len > u64.MAX / 512` (matching upstream `Encoding::encode_len`).
+pub fn Encoding.encode_len(enc: Encoding, len: u64) -> u64 {
+    assert len <= std.u64.MAX / 512u64
+    let bit: u64 = enc_bit(enc)
+    let olen: u64 = encode_pad_len_raw(bit, enc_has_pad(enc), len)
+    let sep_len: u64 = enc_wrap_sep_len(enc)
+    if sep_len == 0u64 {
+        olen
+    } else {
+        let col: u64 = enc_wrap_width(enc)
+        olen + sep_len * div_ceil(olen, col)
+    }
+}
+
+/// Returns the minimum input chunk alignment when streaming/chunking encoding.
+pub fn Encoding.encode_align(enc: Encoding) -> u64 {
+    let bit: u64 = enc_bit(enc)
+    let sep_len: u64 = enc_wrap_sep_len(enc)
+    if sep_len == 0u64 {
+        enc_block_len(bit)
+    } else {
+        (enc_wrap_width(enc) * bit) / 8u64
+    }
+}
+
+/// Returns `(min_input_block_len, min_output_block_len)` for chunked/streaming encoding.
+@inline
+priv fn enc_block_pair(enc: Encoding) -> (u64, u64) {
+    let bit: u64 = enc_bit(enc)
+    let sep_len: u64 = enc_wrap_sep_len(enc)
+    if sep_len == 0u64 {
+        (enc_block_len(bit), dec_block_len(bit))
+    } else {
+        let col: u64 = enc_wrap_width(enc)
+        ((col / dec_block_len(bit)) * enc_block_len(bit), col + sep_len)
+    }
+}
+
+/// Encodes `input` directly into `output` with zero heap allocations.
+/// Traps if `output.len() != enc.encode_len(input.len())`.
+pub fn Encoding.encode_mut(enc: Encoding, input: [u8], mut output: [u8]) {
+    assert output.len() == enc.encode_len(input.len())
+    match enc.repr {
+        .Builtin { id } => {
+            match id {
+                ID_HEXLOWER | ID_HEXLOWER_PERMISSIVE => enc_hex_simd(input, mut output, false),
+                ID_HEXUPPER | ID_HEXUPPER_PERMISSIVE => enc_hex_simd(input, mut output, true),
+                ID_BASE32 => enc_b32_simd(input, mut output, B32_ALPHA_STD, 61u8),
+                ID_BASE32_NOPAD | ID_BASE32_NOPAD_NOCASE | ID_BASE32_NOPAD_VISUAL => {
+                    enc_b32_simd(input, mut output, B32_ALPHA_STD, VAL_INVALID)
+                },
+                ID_BASE32HEX => enc_b32_simd(input, mut output, B32_ALPHA_HEX, 61u8),
+                ID_BASE32HEX_NOPAD => enc_b32_simd(input, mut output, B32_ALPHA_HEX, VAL_INVALID),
+                ID_BASE32_DNSSEC => enc_b32_simd(input, mut output, B32_ALPHA_DNSSEC, VAL_INVALID),
+                ID_BASE32_DNSCURVE => enc_b32_dnscurve(input, mut output),
+                ID_BASE64 => enc_b64_simd(input, mut output, false, 61u8),
+                ID_BASE64_NOPAD => enc_b64_simd(input, mut output, false, VAL_INVALID),
+                ID_BASE64_MIME | ID_BASE64_MIME_PERMISSIVE => enc_b64_mime_simd(input, mut output),
+                ID_BASE64URL => enc_b64_simd(input, mut output, true, 61u8),
+                ID_BASE64URL_NOPAD => enc_b64_simd(input, mut output, true, VAL_INVALID),
+                _ => encode_mut_general(enc, input, mut output),
+            }
+        },
+        .Custom { .. } => encode_mut_general(enc, input, mut output),
+    }
+}
+
+/// Encodes `input` into a newly allocated ASCII `str` (zero extra copy; SSO inline when `<= 23`B).
+pub fn Encoding.encode(enc: Encoding, input: [u8]) -> str {
+    let olen: u64 = enc.encode_len(input.len())
+    if olen == 0u64 {
+        return ""
+    }
+    if olen <= 23u64 {
+        let tmp: [u8; 24] = [0u8; 24]
+        enc.encode_mut(input, mut tmp[0u64..olen])
+        return std.text.from_utf8_lossy(tmp[0u64..olen])
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.zeroed(olen)
+    enc.encode_mut(input, mut b.slice_mut(0u64, olen))
+    b.into_str_lossy()
+}
+
+/// Appends the encoding of `input` directly to `output` (`data-encoding 2.12.0::encode_append`).
+pub fn Encoding.encode_append(enc: Encoding, input: [u8], mut output: str) {
+    let olen: u64 = enc.encode_len(input.len())
+    if olen == 0u64 {
+        return ()
+    }
+    if olen <= 23u64 {
+        let tmp: [u8; 24] = [0u8; 24]
+        enc.encode_mut(input, mut tmp[0u64..olen])
+        output.push(std.text.from_utf8_lossy(tmp[0u64..olen]))
+        return ()
+    }
+    let s: str = enc.encode(input)
+    if output.is_empty() {
+        output = move s
+    } else {
+        output.push(s)
+    }
+}
+
+/// Appends the encoding of `input` directly into a `std.bytes.Bytes` buffer with single resize.
+pub fn Encoding.encode_append_bytes(enc: Encoding, input: [u8], mut output: std.bytes.Bytes) {
+    let add: u64 = enc.encode_len(input.len())
+    if add == 0u64 {
+        return ()
+    }
+    let prev: u64 = output.len()
+    output.resize(prev + add, 0u8)
+    enc.encode_mut(input, mut output.slice_mut(prev, prev + add))
+}
+
+/// Returns the maximum decoded byte length for an input of `len` bytes.
+/// Fails with `DecodeError { position: longest_valid_len, kind: .Length }` if `len` is invalid
+/// (only when the encoding does not ignore any characters).
+pub fn Encoding.decode_len(enc: Encoding, len: u64) -> u64 fails { DecodeError } {
+    assert len <= std.u64.MAX / 8u64
+    let (ilen, olen): (u64, u64) = decode_wrap_len_raw(enc_bit(enc), enc_has_pad(enc), len)
+    if !enc_has_ignore(enc) && len != ilen {
+        fail DecodeError { position: ilen, kind: .Length }
+    }
+    olen
+}
+
+/// Returns the minimum non-ignored input alignment when chunking decoding.
+pub fn Encoding.decode_align(enc: Encoding) -> u64 {
+    dec_block_len(enc_bit(enc))
+}
+
+/// Decodes `input` into `output` with zero heap allocations, returning bytes written.
+/// Traps if `decode_len(input.len())` fails or does not equal `output.len()`.
+pub fn Encoding.decode_mut(enc: Encoding, input: [u8], mut output: [u8]) -> u64 fails { DecodePartial } {
+    let expected: u64 = match try enc.decode_len(input.len()) {
+        .Ok(n) => n,
+        .Err(_) => {
+            assert false
+            0u64
+        },
+    }
+    assert output.len() == expected
+
+    match enc.repr {
+        .Builtin { id } => {
+            match id {
+                ID_HEXLOWER => dec_hex_simd(input, mut output, HEX_DEC_LOWER, 0u64)?,
+                ID_HEXLOWER_PERMISSIVE | ID_HEXUPPER_PERMISSIVE => dec_hex_simd(input, mut output, HEX_DEC_PERM, 256u64)?,
+                ID_HEXUPPER => dec_hex_simd(input, mut output, HEX_DEC_UPPER, 512u64)?,
+                ID_BASE32 => dec_b32_pad_simd(input, mut output, B32_DEC_STD, 768u64, true)?,
+                ID_BASE32_NOPAD => dec_b32_base_simd(input, mut output, B32_DEC_STD, 1024u64, true)?,
+                ID_BASE32_NOPAD_NOCASE => dec_b32_base_simd(input, mut output, B32_DEC_STD_NOCASE, 1280u64, true)?,
+                ID_BASE32_NOPAD_VISUAL => dec_b32_msb_scalar_tail(input, mut output, 0u64, input.len() / 8u64, 1536u64, true)?,
+                ID_BASE32HEX => dec_b32_pad_simd(input, mut output, B32_DEC_HEX, 1792u64, true)?,
+                ID_BASE32HEX_NOPAD => dec_b32_base_simd(input, mut output, B32_DEC_HEX, 2048u64, true)?,
+                ID_BASE32_DNSSEC => dec_b32_base_simd(input, mut output, B32_DEC_HEX_NOCASE, 2304u64, true)?,
+                ID_BASE32_DNSCURVE => dec_b32_dnscurve(input, mut output)?,
+                ID_BASE64 => dec_b64_pad_simd(input, mut output, false, 2816u64, true)?,
+                ID_BASE64_NOPAD => dec_b64_base_simd(input, mut output, false, 3072u64, true)?,
+                ID_BASE64_MIME => {
+                    let (inpos, outpos): (u64, u64) = dec_b64_mime_simd_prefix(input, mut output)
+                    decode_wrap_general_from(enc, 6u64, true, true, true, input, mut output, inpos, outpos)?
+                },
+                ID_BASE64_MIME_PERMISSIVE => {
+                    let (inpos, outpos): (u64, u64) = dec_b64_mime_simd_prefix(input, mut output)
+                    decode_wrap_general_from(enc, 6u64, true, false, true, input, mut output, inpos, outpos)?
+                },
+                ID_BASE64URL => dec_b64_pad_simd(input, mut output, true, 3584u64, true)?,
+                ID_BASE64URL_NOPAD => dec_b64_base_simd(input, mut output, true, 3840u64, true)?,
+                _ => decode_mut_general(enc, input, mut output)?,
+            }
+        },
+        .Custom { .. } => decode_mut_general(enc, input, mut output)?,
+    }
+}
+
+/// Decodes `input` into a newly allocated `Vec<u8>`.
+pub fn Encoding.decode(enc: Encoding, input: [u8]) -> Vec<u8> fails { DecodeError } {
+    let max_len: u64 = enc.decode_len(input.len())?
+    let b: std.bytes.Bytes = std.bytes.Bytes.zeroed(max_len)
+    let written: u64 = enc.decode_mut(input, mut b.slice_mut(0u64, max_len)) catch {
+        DecodePartial { error, .. } => fail error,
+    }
+    b.truncate(written)
+    b.into_vec()
+}
+
+/// Returns the bit-width (`1..=6`) of this encoding.
+pub fn Encoding.bit_width(enc: Encoding) -> u64 {
+    enc_bit(enc)
+}
+
+/// Interprets a byte as a decoding [[Character]].
+pub fn Encoding.interpret_byte(enc: Encoding, byte: u8) -> Character {
+    let v: u8 = enc_val_at(enc, byte)
+    if v == VAL_INVALID {
+        .Invalid
+    } else if v == VAL_IGNORE {
+        .Ignored
+    } else if v == VAL_PADDING {
+        .Padding
+    } else {
+        .Symbol { value: v.to_u64() }
+    }
+}
+
+/// Returns whether this encoding is canonical (checking trailing bits, no padding,
+/// no ignored bytes, and no character translations).
+pub fn Encoding.is_canonical(enc: Encoding) -> bool {
+    if !enc_ctb(enc) {
+        return false
+    }
+    let limit: u8 = (1u64 << enc_bit(enc)).to_u8()
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let v: u8 = enc_val_at(enc, i.to_u8())
+        if v == VAL_INVALID {
+            i += 1u64
+            continue
+        }
+        if v >= limit {
+            return false
+        }
+        if enc_sym_at(enc, v.to_u64()).to_u64() != i {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Reconstructs the canonical [[Specification]] corresponding to `enc`.
+pub fn Encoding.specification(enc: Encoding) -> Specification {
+    let spec: Specification = Specification.new()
+    let bit: u64 = enc_bit(enc)
+    let sym_count: u64 = 1u64 << bit
+    let syms_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sym_count)
+    let i: u64 = 0u64
+    while i < sym_count {
+        syms_b.push_byte(enc_sym_at(enc, i))
+        i += 1u64
+    }
+    spec.symbols = syms_b.into_str_lossy()
+    spec.bit_order = if enc_msb(enc) { .MostSignificantFirst } else { .LeastSignificantFirst }
+    spec.check_trailing_bits = enc_ctb(enc)
+    let pb: u8 = enc_pad_byte(enc)
+    if pb < 128u8 {
+        spec.padding = .Some(pb)
+    }
+
+    let ign_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b: u64 = 0u64
+    while b < 128u64 {
+        if enc_val_at(enc, b.to_u8()) == VAL_IGNORE {
+            ign_b.push_byte(b.to_u8())
+        }
+        b += 1u64
+    }
+    spec.ignore = ign_b.into_str_lossy()
+
+    let sep_len: u64 = enc_wrap_sep_len(enc)
+    if sep_len > 0u64 {
+        spec.wrap.width = enc_wrap_width(enc)
+        let sep_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sep_len)
+        let s: u64 = 0u64
+        while s < sep_len {
+            sep_b.push_byte(enc_wrap_sep_byte(enc, s))
+            s += 1u64
+        }
+        spec.wrap.separator = sep_b.into_str_lossy()
+    }
+
+    let from_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let to_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let limit: u8 = sym_count.to_u8()
+    let c: u64 = 0u64
+    while c < 128u64 {
+        let v: u8 = enc_val_at(enc, c.to_u8())
+        let canon: u8 = if v < limit {
+            enc_sym_at(enc, v.to_u64())
+        } else if v == VAL_PADDING {
+            pb
+        } else {
+            c += 1u64
+            continue
+        }
+        if c.to_u8() != canon {
+            from_b.push_byte(c.to_u8())
+            to_b.push_byte(canon)
+        }
+        c += 1u64
+    }
+    spec.translate.from = from_b.into_str_lossy()
+    spec.translate.to = to_b.into_str_lossy()
+    spec
+}
+
+// ---------------------------------------------------------------------------
+// Streaming `Encoder` Methods
+// ---------------------------------------------------------------------------
+
+/// Encodes `input` fragment and appends complete aligned blocks to `output`.
+pub fn Encoder.append(mut st: Encoder, input: [u8], mut output: str) {
+    let (max_blk, _): (u64, u64) = enc_block_pair(st.encoding)
+    let pos: u64 = 0u64
+    let ilen: u64 = input.len()
+    if st.length != 0u8 {
+        let cur: u64 = st.length.to_u64()
+        let need: u64 = max_blk - cur
+        let add: u64 = if need < ilen { need } else { ilen }
+        let k: u64 = 0u64
+        while k < add {
+            st.buffer[cur + k] = input[k]
+            k += 1u64
+        }
+        st.length = (cur + add).to_u8()
+        pos = add
+        if st.length.to_u64() != max_blk {
+            return ()
+        }
+        st.encoding.encode_append(st.buffer[0u64..max_blk], mut output)
+        st.length = 0u8
+    }
+    let rem: u64 = ilen - pos
+    let full: u64 = floor_mult(rem, max_blk)
+    if full > 0u64 {
+        st.encoding.encode_append(input[pos..pos + full], mut output)
+        pos += full
+    }
+    let tail: u64 = ilen - pos
+    let j: u64 = 0u64
+    while j < tail {
+        st.buffer[j] = input[pos + j]
+        j += 1u64
+    }
+    st.length = tail.to_u8()
+}
+
+/// Flushes any remaining buffered bytes (emitting final padding/wrap separator) to `output`.
+pub fn Encoder.finalize(mut st: Encoder, mut output: str) {
+    let len: u64 = st.length.to_u64()
+    if len > 0u64 {
+        st.encoding.encode_append(st.buffer[0u64..len], mut output)
+        st.length = 0u8
+    }
+}
+
+/// Encodes `input` fragment and appends complete aligned blocks to `output` (`Bytes`).
+pub fn Encoder.append_bytes(mut st: Encoder, input: [u8], mut output: std.bytes.Bytes) {
+    let (max_blk, _): (u64, u64) = enc_block_pair(st.encoding)
+    let pos: u64 = 0u64
+    let ilen: u64 = input.len()
+    if st.length != 0u8 {
+        let cur: u64 = st.length.to_u64()
+        let need: u64 = max_blk - cur
+        let add: u64 = if need < ilen { need } else { ilen }
+        let k: u64 = 0u64
+        while k < add {
+            st.buffer[cur + k] = input[k]
+            k += 1u64
+        }
+        st.length = (cur + add).to_u8()
+        pos = add
+        if st.length.to_u64() != max_blk {
+            return ()
+        }
+        st.encoding.encode_append_bytes(st.buffer[0u64..max_blk], mut output)
+        st.length = 0u8
+    }
+    let rem: u64 = ilen - pos
+    let full: u64 = floor_mult(rem, max_blk)
+    if full > 0u64 {
+        st.encoding.encode_append_bytes(input[pos..pos + full], mut output)
+        pos += full
+    }
+    let tail: u64 = ilen - pos
+    let j: u64 = 0u64
+    while j < tail {
+        st.buffer[j] = input[pos + j]
+        j += 1u64
+    }
+    st.length = tail.to_u8()
+}
+
+/// Flushes any remaining buffered bytes to `output` (`Bytes`).
+pub fn Encoder.finalize_bytes(mut st: Encoder, mut output: std.bytes.Bytes) {
+    let len: u64 = st.length.to_u64()
+    if len > 0u64 {
+        st.encoding.encode_append_bytes(st.buffer[0u64..len], mut output)
+        st.length = 0u8
+    }
+}

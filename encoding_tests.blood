@@ -1,0 +1,818 @@
+/// Comprehensive unit & parity tests for `data_encoding` against `data-encoding 2.12.0`
+/// and RFC 4648 / RFC 5155 / RFC 2045 / DNSCurve specifications.
+namespace data_encoding
+
+// ---------------------------------------------------------------------------
+// Test Helpers
+// ---------------------------------------------------------------------------
+
+priv fn assert_roundtrip_and_general_parity(enc: Encoding, input: [u8]) {
+    let olen: u64 = enc.encode_len(input.len())
+    let fast_enc: std.bytes.Bytes = std.bytes.Bytes.zeroed(olen)
+    let gen_enc: std.bytes.Bytes = std.bytes.Bytes.zeroed(olen)
+    enc.encode_mut(input, mut fast_enc.slice_mut(0u64, olen))
+    encode_mut_general(enc, input, mut gen_enc.slice_mut(0u64, olen))
+    assert std.bytes.eq(fast_enc.view_of(), gen_enc.view_of())
+
+    let encoded_str: str = enc.encode(input)
+    assert std.bytes.eq(encoded_str, fast_enc.view_of())
+
+    let dlen: u64 = enc.decode_len(olen) catch {
+        _ => {
+            assert false
+            0u64
+        },
+    }
+    let fast_dec: std.bytes.Bytes = std.bytes.Bytes.zeroed(dlen)
+    let gen_dec: std.bytes.Bytes = std.bytes.Bytes.zeroed(dlen)
+    let w_fast: u64 = enc.decode_mut(fast_enc.view_of(), mut fast_dec.slice_mut(0u64, dlen)) catch {
+        _ => {
+            assert false
+            0u64
+        },
+    }
+    let w_gen: u64 = decode_mut_general(enc, fast_enc.view_of(), mut gen_dec.slice_mut(0u64, dlen)) catch {
+        _ => {
+            assert false
+            0u64
+        },
+    }
+    assert w_fast == input.len()
+    assert w_gen == input.len()
+    assert std.bytes.eq(fast_dec.view_range(0u64, w_fast), input)
+    assert std.bytes.eq(gen_dec.view_range(0u64, w_gen), input)
+
+    let decoded_vec: Vec<u8> = enc.decode(fast_enc.view_of()) catch {
+        _ => {
+            assert false
+            []
+        },
+    }
+    assert std.bytes.eq(decoded_vec.view_of(), input)
+}
+
+priv fn assert_decode_mut_parity(enc: Encoding, raw: [u8]) {
+    let dlen_res: Result<u64, DecodeError> = try enc.decode_len(raw.len())
+    match dlen_res {
+        .Err(_) => return (),
+        .Ok(dlen) => {
+            let fast_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(dlen)
+            let gen_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(dlen)
+            let r_fast: Result<u64, DecodePartial> = try enc.decode_mut(raw, mut fast_buf.slice_mut(0u64, dlen))
+            let r_gen: Result<u64, DecodePartial> = try decode_mut_general(enc, raw, mut gen_buf.slice_mut(0u64, dlen))
+            assert r_fast == r_gen
+            match r_fast {
+                .Ok(w) => {
+                    assert std.bytes.eq(fast_buf.view_range(0u64, w), gen_buf.view_range(0u64, w))
+                },
+                .Err(p) => {
+                    assert p.read <= p.error.position
+                    assert std.bytes.eq(fast_buf.view_range(0u64, p.written), gen_buf.view_range(0u64, p.written))
+                },
+            }
+        },
+    }
+}
+
+priv fn all_builtins() -> Vec<Encoding> {
+    [
+        HEXLOWER, HEXLOWER_PERMISSIVE, HEXUPPER, HEXUPPER_PERMISSIVE,
+        BASE32, BASE32_NOPAD, BASE32_NOPAD_NOCASE, BASE32_NOPAD_VISUAL,
+        BASE32HEX, BASE32HEX_NOPAD, BASE32_DNSSEC, BASE32_DNSCURVE,
+        BASE64, BASE64_NOPAD, BASE64_MIME, BASE64_MIME_PERMISSIVE,
+        BASE64URL, BASE64URL_NOPAD,
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// 1. RFC 4648 Section 10 Test Vectors
+// ---------------------------------------------------------------------------
+
+test "rfc4648_hex_vectors" {
+    assert HEXUPPER.encode("") == ""
+    assert HEXUPPER.encode("f") == "66"
+    assert HEXUPPER.encode("fo") == "666F"
+    assert HEXUPPER.encode("foo") == "666F6F"
+    assert HEXUPPER.encode("foob") == "666F6F62"
+    assert HEXUPPER.encode("fooba") == "666F6F6261"
+    assert HEXUPPER.encode("foobar") == "666F6F626172"
+
+    assert HEXLOWER.encode("foobar") == "666f6f626172"
+    let deadbeef: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    assert HEXLOWER.encode(deadbeef) == "deadbeef"
+    assert HEXUPPER.encode(deadbeef) == "DEADBEEF"
+    assert std.bytes.eq(HEXLOWER.decode("deadbeef")?.view_of(), deadbeef)
+    assert std.bytes.eq(HEXUPPER.decode("DEADBEEF")?.view_of(), deadbeef)
+    assert std.bytes.eq(HEXLOWER_PERMISSIVE.decode("DeadBeef")?.view_of(), deadbeef)
+    assert std.bytes.eq(HEXUPPER_PERMISSIVE.decode("DeadBeef")?.view_of(), deadbeef)
+
+    // Strict case rejection
+    assert (try HEXLOWER.decode("DeadBeef")) == .Err(DecodeError { position: 0u64, kind: .Symbol })
+    assert (try HEXUPPER.decode("deadbeef")) == .Err(DecodeError { position: 0u64, kind: .Symbol })
+    assert (try HEXLOWER.decode("deAd")) == .Err(DecodeError { position: 2u64, kind: .Symbol })
+    assert (try HEXUPPER.decode("DEaD")) == .Err(DecodeError { position: 2u64, kind: .Symbol })
+    assert (try HEXLOWER.decode("abc")) == .Err(DecodeError { position: 2u64, kind: .Length })
+}
+
+test "rfc4648_base32_and_base32hex_vectors" {
+    assert BASE32.encode("") == ""
+    assert BASE32.encode("f") == "MY======"
+    assert BASE32.encode("fo") == "MZXQ===="
+    assert BASE32.encode("foo") == "MZXW6==="
+    assert BASE32.encode("foob") == "MZXW6YQ="
+    assert BASE32.encode("fooba") == "MZXW6YTB"
+    assert BASE32.encode("foobar") == "MZXW6YTBOI======"
+    assert BASE32.encode("Hello world") == "JBSWY3DPEB3W64TMMQ======"
+
+    assert BASE32_NOPAD.encode("") == ""
+    assert BASE32_NOPAD.encode("f") == "MY"
+    assert BASE32_NOPAD.encode("fo") == "MZXQ"
+    assert BASE32_NOPAD.encode("foo") == "MZXW6"
+    assert BASE32_NOPAD.encode("foob") == "MZXW6YQ"
+    assert BASE32_NOPAD.encode("fooba") == "MZXW6YTB"
+    assert BASE32_NOPAD.encode("foobar") == "MZXW6YTBOI"
+
+    assert BASE32HEX.encode("") == ""
+    assert BASE32HEX.encode("f") == "CO======"
+    assert BASE32HEX.encode("fo") == "CPNG===="
+    assert BASE32HEX.encode("foo") == "CPNMU==="
+    assert BASE32HEX.encode("foob") == "CPNMUOG="
+    assert BASE32HEX.encode("fooba") == "CPNMUOJ1"
+    assert BASE32HEX.encode("foobar") == "CPNMUOJ1E8======"
+
+    assert BASE32HEX_NOPAD.encode("foobar") == "CPNMUOJ1E8"
+    assert std.bytes.eq(BASE32.decode("MZXW6YTBOI======")?.view_of(), "foobar")
+    assert std.bytes.eq(BASE32_NOPAD.decode("MZXW6YTBOI")?.view_of(), "foobar")
+    assert std.bytes.eq(BASE32HEX.decode("CPNMUOJ1E8======")?.view_of(), "foobar")
+    assert std.bytes.eq(BASE32HEX_NOPAD.decode("CPNMUOJ1E8")?.view_of(), "foobar")
+}
+
+test "rfc4648_base64_and_base64url_vectors" {
+    assert BASE64.encode("") == ""
+    assert BASE64.encode("f") == "Zg=="
+    assert BASE64.encode("fo") == "Zm8="
+    assert BASE64.encode("foo") == "Zm9v"
+    assert BASE64.encode("foob") == "Zm9vYg=="
+    assert BASE64.encode("fooba") == "Zm9vYmE="
+    assert BASE64.encode("foobar") == "Zm9vYmFy"
+    assert BASE64.encode("Hello world") == "SGVsbG8gd29ybGQ="
+
+    assert BASE64_NOPAD.encode("f") == "Zg"
+    assert BASE64_NOPAD.encode("fo") == "Zm8"
+    assert BASE64_NOPAD.encode("foobar") == "Zm9vYmFy"
+
+    let bin: [u8; 3] = [0xFBu8, 0xEFu8, 0xFFu8]
+    assert BASE64.encode(bin) == "++//"
+    assert BASE64URL.encode(bin) == "--__"
+    let bin2: [u8; 3] = [0xFBu8, 0xEFu8, 0xFEu8]
+    assert BASE64.encode(bin2) == "++/+"
+    assert BASE64URL.encode(bin2) == "--_-"
+    assert BASE64URL_NOPAD.encode([0xFBu8, 0xFFu8]) == "-_8"
+    assert BASE64URL.encode([0xFBu8, 0xFFu8]) == "-_8="
+    assert std.bytes.eq(BASE64URL.decode("--__")?.view_of(), bin)
+    assert std.bytes.eq(BASE64URL.decode("--_-")?.view_of(), bin2)
+    assert std.bytes.eq(BASE64URL_NOPAD.decode("-_8")?.view_of(), [0xFBu8, 0xFFu8])
+}
+
+// ---------------------------------------------------------------------------
+// 2. All 18 Built-ins: Specification Parity, Metadata, Special Variants
+// ---------------------------------------------------------------------------
+
+test "all_18_builtins_match_specification_and_roundtrip_spec" {
+    let list: Vec<Encoding> = all_builtins()
+    assert list.len() == 18u64
+    let i: u64 = 0u64
+    while i < list.len() {
+        let enc: Encoding = list[i].clone()
+        let spec: Specification = enc.specification()
+        let rebuilt: Encoding = spec.encoding()?
+        assert rebuilt == enc
+        assert enc == rebuilt
+        i += 1u64
+    }
+
+    // Explicitly verify each of the 18 built-ins against its documented upstream Specification
+    let s1: Specification = Specification.new()
+    s1.symbols = "0123456789abcdef"
+    assert HEXLOWER == s1.encoding()?
+
+    let s2: Specification = s1.clone()
+    s2.translate.from = "ABCDEF"
+    s2.translate.to = "abcdef"
+    assert HEXLOWER_PERMISSIVE == s2.encoding()?
+
+    let s3: Specification = Specification.new()
+    s3.symbols = "0123456789ABCDEF"
+    assert HEXUPPER == s3.encoding()?
+
+    let s4: Specification = s3.clone()
+    s4.translate.from = "abcdef"
+    s4.translate.to = "ABCDEF"
+    assert HEXUPPER_PERMISSIVE == s4.encoding()?
+
+    let s5: Specification = Specification.new()
+    s5.symbols = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    s5.padding = .Some(61u8)
+    assert BASE32 == s5.encoding()?
+
+    let s6: Specification = Specification.new()
+    s6.symbols = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    assert BASE32_NOPAD == s6.encoding()?
+
+    let s7: Specification = s6.clone()
+    s7.translate.from = "abcdefghijklmnopqrstuvwxyz"
+    s7.translate.to = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    assert BASE32_NOPAD_NOCASE == s7.encoding()?
+
+    let s8: Specification = s6.clone()
+    s8.translate.from = "01l8"
+    s8.translate.to = "OIIB"
+    assert BASE32_NOPAD_VISUAL == s8.encoding()?
+
+    let s9: Specification = Specification.new()
+    s9.symbols = "0123456789ABCDEFGHIJKLMNOPQRSTUV"
+    s9.padding = .Some(61u8)
+    assert BASE32HEX == s9.encoding()?
+
+    let s10: Specification = Specification.new()
+    s10.symbols = "0123456789ABCDEFGHIJKLMNOPQRSTUV"
+    assert BASE32HEX_NOPAD == s10.encoding()?
+
+    let s11: Specification = Specification.new()
+    s11.symbols = "0123456789abcdefghijklmnopqrstuv"
+    s11.translate.from = "ABCDEFGHIJKLMNOPQRSTUV"
+    s11.translate.to = "abcdefghijklmnopqrstuv"
+    assert BASE32_DNSSEC == s11.encoding()?
+
+    let s12: Specification = Specification.new()
+    s12.symbols = "0123456789bcdfghjklmnpqrstuvwxyz"
+    s12.bit_order = .LeastSignificantFirst
+    s12.translate.from = "BCDFGHJKLMNPQRSTUVWXYZ"
+    s12.translate.to = "bcdfghjklmnpqrstuvwxyz"
+    assert BASE32_DNSCURVE == s12.encoding()?
+
+    let s13: Specification = Specification.new()
+    s13.symbols = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    s13.padding = .Some(61u8)
+    assert BASE64 == s13.encoding()?
+
+    let s14: Specification = Specification.new()
+    s14.symbols = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    assert BASE64_NOPAD == s14.encoding()?
+
+    let s15: Specification = s13.clone()
+    s15.wrap.width = 76u64
+    s15.wrap.separator = "\r\n"
+    assert BASE64_MIME == s15.encoding()?
+
+    let s16: Specification = s15.clone()
+    s16.check_trailing_bits = false
+    assert BASE64_MIME_PERMISSIVE == s16.encoding()?
+
+    let s17: Specification = Specification.new()
+    s17.symbols = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    s17.padding = .Some(61u8)
+    assert BASE64URL == s17.encoding()?
+
+    let s18: Specification = Specification.new()
+    s18.symbols = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    assert BASE64URL_NOPAD == s18.encoding()?
+}
+
+test "builtins_metadata_is_canonical_align_interpret_byte" {
+    assert HEXLOWER.is_canonical()
+    assert !HEXLOWER_PERMISSIVE.is_canonical()
+    assert HEXUPPER.is_canonical()
+    assert !HEXUPPER_PERMISSIVE.is_canonical()
+    assert !BASE32.is_canonical()
+    assert BASE32_NOPAD.is_canonical()
+    assert !BASE32_NOPAD_NOCASE.is_canonical()
+    assert !BASE32_NOPAD_VISUAL.is_canonical()
+    assert !BASE32HEX.is_canonical()
+    assert BASE32HEX_NOPAD.is_canonical()
+    assert !BASE32_DNSSEC.is_canonical()
+    assert !BASE32_DNSCURVE.is_canonical()
+    assert !BASE64.is_canonical()
+    assert BASE64_NOPAD.is_canonical()
+    assert !BASE64_MIME.is_canonical()
+    assert !BASE64_MIME_PERMISSIVE.is_canonical()
+    assert !BASE64URL.is_canonical()
+    assert BASE64URL_NOPAD.is_canonical()
+
+    assert HEXLOWER.bit_width() == 4u64
+    assert BASE32.bit_width() == 5u64
+    assert BASE64.bit_width() == 6u64
+
+    assert HEXLOWER.encode_align() == 1u64
+    assert HEXLOWER.decode_align() == 2u64
+    assert BASE32.encode_align() == 5u64
+    assert BASE32.decode_align() == 8u64
+    assert BASE64.encode_align() == 3u64
+    assert BASE64.decode_align() == 4u64
+    assert BASE64_MIME.encode_align() == 57u64
+    assert BASE64_MIME.decode_align() == 4u64
+
+    assert BASE64_MIME.interpret_byte(65u8) == .Symbol { value: 0u64 }
+    assert BASE64_MIME.interpret_byte(65u8).is_symbol() == .Some(0u64)
+    assert BASE64_MIME.interpret_byte(61u8).is_padding()
+    assert BASE64_MIME.interpret_byte(13u8).is_ignored()
+    assert BASE64_MIME.interpret_byte(10u8).is_ignored()
+    assert BASE64_MIME.interpret_byte(33u8).is_invalid()
+    assert BASE64_MIME.interpret_byte(200u8).is_invalid()
+    assert BASE64_MIME.interpret_byte(61u8).is_symbol() == .None
+}
+
+test "special_base32_variants_nocase_visual_dnssec_dnscurve" {
+    // BASE32_NOPAD_NOCASE
+    assert std.bytes.eq(BASE32_NOPAD_NOCASE.decode("jbswy3dpeb3w64tmmq")?.view_of(), "Hello world")
+    assert std.bytes.eq(BASE32_NOPAD_NOCASE.decode("JbSwY3DpEb3W64TmMq")?.view_of(), "Hello world")
+    assert BASE32_NOPAD_NOCASE.encode("Hello world") == "JBSWY3DPEB3W64TMMQ"
+
+    // BASE32_NOPAD_VISUAL (`01l8` -> `OIIB`; 4-char "OIIB" has non-zero trailing bits in 'B'=1)
+    assert (try BASE32_NOPAD_VISUAL.decode("01l8")) == .Err(DecodeError { position: 3u64, kind: .Trailing })
+    assert std.bytes.eq(BASE32_NOPAD_VISUAL.decode("01l8AAAA")?.view_of(), BASE32_NOPAD_VISUAL.decode("OIIBAAAA")?.view_of())
+    assert BASE32_NOPAD_VISUAL.encode(BASE32_NOPAD_VISUAL.decode("01l8AAAA")?.view_of()) == "OIIBAAAA"
+    assert (try BASE32_NOPAD_VISUAL.decode("oiibaaaa")) == .Err(DecodeError { position: 0u64, kind: .Symbol })
+
+    // BASE32_DNSSEC (RFC 5155: lowercase hex-alphabet, case-insensitive decode)
+    assert BASE32_DNSSEC.encode("foobar") == "cpnmuoj1e8"
+    assert std.bytes.eq(BASE32_DNSSEC.decode("CPNMUOJ1E8")?.view_of(), "foobar")
+    assert std.bytes.eq(BASE32_DNSSEC.decode("CpNmUoJ1e8")?.view_of(), "foobar")
+
+    // BASE32_DNSCURVE (LSB-first)
+    let dns_bytes: [u8; 2] = [0x64u8, 0x88u8]
+    assert BASE32_DNSCURVE.encode(dns_bytes) == "4321"
+    assert std.bytes.eq(BASE32_DNSCURVE.decode("4321")?.view_of(), dns_bytes)
+    // Case-insensitive decoding for DNSCurve
+    let sample: [u8; 5] = [0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9Au8]
+    let enc_dc: str = BASE32_DNSCURVE.encode(sample)
+    assert std.bytes.eq(BASE32_DNSCURVE.decode(enc_dc)?.view_of(), sample)
+    // LSB trailing bit check: "4322" has non-zero top trailing bits in symbol 3 ('2' = 0b00010, mask = 0b11110)
+    assert (try BASE32_DNSCURVE.decode("4322")) == .Err(DecodeError { position: 3u64, kind: .Trailing })
+}
+
+// ---------------------------------------------------------------------------
+// 3. Upstream Discrepancy Table, Error Precedence & DecodePartial Parity
+// ---------------------------------------------------------------------------
+
+test "upstream_docstring_discrepancy_table_exact_parity" {
+    // Table from `data-encoding 2.12.0` src/lib.rs lines 97-105
+    assert (try BASE64.decode("AAB=")) == .Err(DecodeError { position: 2u64, kind: .Trailing })
+    assert (try BASE64.decode("AA\nB=")) == .Err(DecodeError { position: 4u64, kind: .Length })
+    assert (try BASE64.decode("AAB")) == .Err(DecodeError { position: 0u64, kind: .Length })
+    assert (try BASE64.decode("AAA")) == .Err(DecodeError { position: 0u64, kind: .Length })
+    assert (try BASE64.decode("A\rA\nB=")) == .Err(DecodeError { position: 4u64, kind: .Length })
+    assert (try BASE64.decode("-_\r\n")) == .Err(DecodeError { position: 0u64, kind: .Symbol })
+    assert std.bytes.eq(BASE64.decode("AA==AA==")?.view_of(), [0u8, 0u8])
+    assert std.bytes.eq(BASE64.decode("SGVsbA==byB3b3JsZA==")?.view_of(), "Hello world")
+
+    // Display formatting parity
+    let e: DecodeError = DecodeError { position: 2u64, kind: .Trailing }
+    assert e.display() == "non-zero trailing bits at 2"
+    assert DecodeKind.Length.as_str() == "invalid length"
+    assert DecodeKind.Symbol.as_str() == "invalid symbol"
+    assert DecodeKind.Padding.as_str() == "invalid padding length"
+}
+
+test "exact_padding_symbol_trailing_precedence" {
+    // Padded Base64 edge cases
+    assert (try BASE64.decode("====")) == .Err(DecodeError { position: 0u64, kind: .Padding })
+    assert (try BASE64.decode("A===")) == .Err(DecodeError { position: 1u64, kind: .Padding })
+    assert (try BASE64.decode("!===")) == .Err(DecodeError { position: 1u64, kind: .Padding })
+    assert (try BASE64.decode("A=A=")) == .Err(DecodeError { position: 1u64, kind: .Symbol })
+    assert (try BASE64.decode("==A=")) == .Err(DecodeError { position: 0u64, kind: .Symbol })
+    assert (try BASE64.decode("A=AA")) == .Err(DecodeError { position: 1u64, kind: .Symbol })
+    assert (try BASE64.decode("A!==")) == .Err(DecodeError { position: 1u64, kind: .Symbol })
+    assert (try BASE64.decode("AB==")) == .Err(DecodeError { position: 1u64, kind: .Trailing })
+    assert (try BASE64.decode("AAB=")) == .Err(DecodeError { position: 2u64, kind: .Trailing })
+    assert std.bytes.eq(BASE64.decode("AA==")?.view_of(), [0u8])
+    assert std.bytes.eq(BASE64.decode("AAA=")?.view_of(), [0u8, 0u8])
+
+    // Padded Base32 edge cases (invalid pad counts: 8, 7, 5, 2 pads => inlen 0, 1, 3, 6)
+    assert (try BASE32.decode("========")) == .Err(DecodeError { position: 0u64, kind: .Padding })
+    assert (try BASE32.decode("A=======")) == .Err(DecodeError { position: 1u64, kind: .Padding })
+    assert (try BASE32.decode("AAA=====")) == .Err(DecodeError { position: 3u64, kind: .Padding })
+    assert (try BASE32.decode("AAAAAA==")) == .Err(DecodeError { position: 6u64, kind: .Padding })
+    assert (try BASE32.decode("AB======")) == .Err(DecodeError { position: 1u64, kind: .Trailing })
+    assert (try BASE32.decode("AAAB====")) == .Err(DecodeError { position: 3u64, kind: .Trailing })
+    assert (try BASE32.decode("AAAAB===")) == .Err(DecodeError { position: 4u64, kind: .Trailing })
+    assert (try BASE32.decode("AAAAAAB=")) == .Err(DecodeError { position: 6u64, kind: .Trailing })
+    assert std.bytes.eq(BASE32.decode("MY======MZXQ====")?.view_of(), "ffo")
+
+    // Unpadded Base32 invalid lengths (1, 3, 6 mod 8)
+    assert (try BASE32_NOPAD.decode_len(1u64)) == .Err(DecodeError { position: 0u64, kind: .Length })
+    assert (try BASE32_NOPAD.decode_len(3u64)) == .Err(DecodeError { position: 2u64, kind: .Length })
+    assert (try BASE32_NOPAD.decode_len(6u64)) == .Err(DecodeError { position: 5u64, kind: .Length })
+    assert (try BASE32_NOPAD.decode_len(9u64)) == .Err(DecodeError { position: 8u64, kind: .Length })
+    assert (try BASE32_NOPAD.decode_len(11u64)) == .Err(DecodeError { position: 10u64, kind: .Length })
+    assert (try BASE32_NOPAD.decode_len(14u64)) == .Err(DecodeError { position: 13u64, kind: .Length })
+
+    // Verify DecodePartial exact `read` and `written` on Base64, Base32, Hex
+    let out64: [u8; 6] = [0u8; 6]
+    let p1: Result<u64, DecodePartial> = try BASE64.decode_mut("Zm9vAAB=", mut out64)
+    assert p1 == .Err(DecodePartial {
+        read: 4u64,
+        written: 3u64,
+        error: DecodeError { position: 6u64, kind: .Trailing },
+    })
+    assert std.bytes.eq(out64[0u64..3u64], "foo")
+
+    let out64_np: [u8; 5] = [0u8; 5]
+    let p2: Result<u64, DecodePartial> = try BASE64_NOPAD.decode_mut("Zm9vAAB", mut out64_np)
+    assert p2 == .Err(DecodePartial {
+        read: 4u64,
+        written: 3u64,
+        error: DecodeError { position: 6u64, kind: .Trailing },
+    })
+    assert std.bytes.eq(out64_np[0u64..3u64], "foo")
+
+    let out_hex: [u8; 4] = [0u8; 4]
+    let p3: Result<u64, DecodePartial> = try HEXLOWER.decode_mut("61626z64", mut out_hex)
+    assert p3 == .Err(DecodePartial {
+        read: 4u64,
+        written: 2u64,
+        error: DecodeError { position: 5u64, kind: .Symbol },
+    })
+    assert std.bytes.eq(out_hex[0u64..2u64], "ab")
+}
+
+// ---------------------------------------------------------------------------
+// 4. MIME Wrapping, Ignore Characters, Trailing Bits Policy
+// ---------------------------------------------------------------------------
+
+test "base64_mime_and_mime_permissive_wrapping_and_errors" {
+    assert BASE64_MIME.encode("") == ""
+    assert BASE64_MIME.encode("a") == "YQ==\r\n"
+
+    // 57 bytes -> exactly one 76-char line + "\r\n" = 78 bytes
+    let buf57: [u8; 57] = [0u8; 57]
+    let i: u64 = 0u64
+    while i < 57u64 {
+        buf57[i] = (i * 7u64 + 1u64).to_u8()
+        i += 1u64
+    }
+    let m57: str = BASE64_MIME.encode(buf57)
+    assert m57.len() == 78u64
+    assert m57.byte(76u64) == 13u8 && m57.byte(77u64) == 10u8
+    assert std.bytes.eq(BASE64_MIME.decode(m57)?.view_of(), buf57)
+
+    // 180 bytes -> 3 full 76-char lines (171B) + 1 short line (9B -> 12 chars + "\r\n")
+    let buf180: [u8; 180] = [0u8; 180]
+    let j: u64 = 0u64
+    while j < 180u64 {
+        buf180[j] = ((j * 31u64 + 13u64) & 0xFFu64).to_u8()
+        j += 1u64
+    }
+    assert_roundtrip_and_general_parity(BASE64_MIME, buf180)
+    assert_roundtrip_and_general_parity(BASE64_MIME_PERMISSIVE, buf180)
+
+    // Non-zero trailing bits: rejected by BASE64_MIME, accepted by BASE64_MIME_PERMISSIVE
+    assert (try BASE64_MIME.decode("AAB=\r\n")) == .Err(DecodeError { position: 2u64, kind: .Trailing })
+    assert std.bytes.eq(BASE64_MIME_PERMISSIVE.decode("AAB=\r\n")?.view_of(), [0u8, 0u8])
+
+    // Subtle ignore/wrap error positions matching upstream `decode_wrap_mut`
+    assert (try BASE64_MIME.decode("AAAA\r\n!")) == .Err(DecodeError { position: 6u64, kind: .Length })
+    assert (try BASE64_MIME.decode("AAAA\r\nA")) == .Err(DecodeError { position: 6u64, kind: .Length })
+    assert (try BASE64_MIME.decode("AAAA\r\n\r\n!==")) == .Err(DecodeError { position: 8u64, kind: .Length })
+    assert (try BASE64_MIME.decode("A\r\nB\r\nC")) == .Err(DecodeError { position: 0u64, kind: .Length })
+    assert std.bytes.eq(BASE64_MIME.decode("A\r\nB\r\nC\r\nD")?.view_of(), [0u8, 0x10u8, 0x83u8])
+    assert std.bytes.eq(BASE64_MIME.decode("\r\n\r\n")?.view_of(), [])
+    assert (try BASE64_MIME.decode("====\r\n")) == .Err(DecodeError { position: 0u64, kind: .Padding })
+
+    // Verify SIMD MIME prefix matches general engine on multi-line MIME with injected errors
+    let m180: str = BASE64_MIME.encode(buf180)
+    let corrupt: Vec<u8> = std.bytes.of_str(m180)
+    corrupt[78u64] = 33u8 // '!' at start of line 2 right after "\r\n"
+    assert_decode_mut_parity(BASE64_MIME, corrupt.view_of())
+
+    let corrupt2: Vec<u8> = std.bytes.of_str(m180)
+    corrupt2[156u64] = 33u8 // '!' at start of line 3
+    assert_decode_mut_parity(BASE64_MIME, corrupt2.view_of())
+
+    // Truncated right after line 2 + 1 byte
+    assert_decode_mut_parity(BASE64_MIME, m180[0u64..157u64])
+    assert_decode_mut_parity(BASE64_MIME, m180[0u64..156u64])
+    assert_decode_mut_parity(BASE64_MIME, m180[0u64..155u64])
+}
+
+// ---------------------------------------------------------------------------
+// 5. All 6 Bit-Widths (1..=6), MSB & LSB, Custom Specifications & Errors
+// ---------------------------------------------------------------------------
+
+test "all_six_bit_widths_msb_and_lsb_and_custom_extensions" {
+    // Bit 1: Binary MSB vs LSB (upstream docstring example)
+    let spec1: Specification = Specification.new()
+    spec1.symbols = "01"
+    let bin_msb: Encoding = spec1.encoding()?
+    spec1.bit_order = .LeastSignificantFirst
+    let bin_lsb: Encoding = spec1.encoding()?
+    assert bin_msb.encode([0b0101_0011u8]) == "01010011"
+    assert bin_lsb.encode([0b0101_0011u8]) == "11001010"
+    assert bin_msb.encode("Bit") == "010000100110100101110100"
+    assert_roundtrip_and_general_parity(bin_msb, "Hello binary 123!")
+    assert_roundtrip_and_general_parity(bin_lsb, "Hello binary 123!")
+
+    // Bit 2: Base4 (DNA ACGT) MSB & LSB
+    let spec2: Specification = Specification.new()
+    spec2.symbols = "ACGT"
+    let b4_msb: Encoding = spec2.encoding()?
+    spec2.bit_order = .LeastSignificantFirst
+    let b4_lsb: Encoding = spec2.encoding()?
+    assert_roundtrip_and_general_parity(b4_msb, "Base4 DNA test!")
+    assert_roundtrip_and_general_parity(b4_lsb, "Base4 DNA test!")
+    assert (try b4_msb.decode_len(3u64)) == .Err(DecodeError { position: 0u64, kind: .Length })
+    assert (try b4_msb.decode_len(5u64)) == .Err(DecodeError { position: 4u64, kind: .Length })
+
+    // Bit 3: Octal (unpadded & padded + concatenated, upstream docstring examples)
+    let spec3: Specification = Specification.new()
+    spec3.symbols = "01234567"
+    let oct: Encoding = spec3.encoding()?
+    assert oct.encode("Bit") == "20464564"
+    assert oct.encode("B") == "204"
+    assert (try oct.decode_len(2u64)) == .Err(DecodeError { position: 0u64, kind: .Length })
+    assert (try oct.decode_len(5u64)) == .Err(DecodeError { position: 3u64, kind: .Length })
+    assert (try oct.decode("205")) == .Err(DecodeError { position: 2u64, kind: .Trailing })
+
+    spec3.padding = .Some(61u8)
+    let oct_pad: Encoding = spec3.encoding()?
+    assert oct_pad.encode("B") == "204====="
+    assert oct_pad.encode("it") == "322720=="
+    assert std.bytes.eq(oct_pad.decode("204=====322720==")?.view_of(), "Bit")
+    assert_roundtrip_and_general_parity(oct_pad, "Octal padded roundtrip 0123456789!")
+
+    spec3.bit_order = .LeastSignificantFirst
+    let oct_lsb: Encoding = spec3.encoding()?
+    assert_roundtrip_and_general_parity(oct_lsb, "Octal LSB padded!")
+
+    // Custom ignore + wrap + translate (upstream docstring examples)
+    let hex_ign_spec: Specification = HEXLOWER.specification()
+    hex_ign_spec.ignore = " \t"
+    let hex_ign: Encoding = hex_ign_spec.encoding()?
+    assert std.bytes.eq(hex_ign.decode("42 69 74")?.view_of(), hex_ign.decode("426974")?.view_of())
+    assert (try hex_ign.decode("61 62 6")) == .Err(DecodeError { position: 6u64, kind: .Length })
+    assert (try hex_ign.decode("616")) == .Err(DecodeError { position: 2u64, kind: .Length })
+
+    let b64_wrap_spec: Specification = BASE64.specification()
+    b64_wrap_spec.wrap.width = 8u64
+    b64_wrap_spec.wrap.separator = " "
+    let b64_wrap: Encoding = b64_wrap_spec.encoding()?
+    assert b64_wrap.encode("Hey you") == "SGV5IHlv dQ== "
+    assert b64_wrap.encode("") == ""
+    assert std.bytes.eq(b64_wrap.decode("SGV5IHlv dQ== ")?.view_of(), "Hey you")
+
+    let hex_tr_spec: Specification = HEXLOWER.specification()
+    hex_tr_spec.translate.from = "ABCDEFOIl"
+    hex_tr_spec.translate.to = "abcdef011"
+    let hex_tr: Encoding = hex_tr_spec.encoding()?
+    assert std.bytes.eq(hex_tr.decode("BOIl")?.view_of(), hex_tr.decode("b011")?.view_of())
+
+    // Bit 6 LSB-first custom Base64 + translate-to-padding
+    let b64_lsb_spec: Specification = BASE64.specification()
+    b64_lsb_spec.bit_order = .LeastSignificantFirst
+    b64_lsb_spec.translate.from = "."
+    b64_lsb_spec.translate.to = "="
+    let b64_lsb: Encoding = b64_lsb_spec.encoding()?
+    assert_roundtrip_and_general_parity(b64_lsb, "Custom LSB Base64 with alt pad")
+    let e_one: str = b64_lsb.encode("A")
+    let alt_one: str = e_one.replace("=", ".")
+    assert std.bytes.eq(b64_lsb.decode(alt_one)?.view_of(), "A")
+}
+
+test "all_8_specification_errors_and_idempotency" {
+    // 1. BadSize
+    let s: Specification = Specification.new()
+    s.symbols = "012"
+    assert (try s.encoding()) == .Err(.BadSize)
+    s.symbols = ""
+    assert (try s.encoding()) == .Err(.BadSize)
+
+    // 2. NotAscii (in symbols, padding, ignore, wrap.separator, translate.from, translate.to)
+    let s_na: Specification = Specification.new()
+    s_na.symbols = "0\u{00E9}" // UTF-8 2 bytes -> len 3 -> BadSize; use 1-byte + 2-byte + 1-byte = len 4!
+    s_na.symbols = "01\u{00E9}" // bytes: '0', '1', 0xC3, 0xA9 (len 4 -> bit=2, hits 0xC3 >= 128!)
+    assert (try s_na.encoding()) == .Err(.NotAscii)
+
+    let s_napad: Specification = Specification.new()
+    s_napad.symbols = "01234567"
+    s_napad.padding = .Some(0x80u8)
+    assert (try s_napad.encoding()) == .Err(.NotAscii)
+
+    // 3. Duplicate
+    let s_dup: Specification = Specification.new()
+    s_dup.symbols = "aa"
+    assert (try s_dup.encoding()) == .Err(.Duplicate { byte: 97u8 })
+
+    let s_dup_pad: Specification = Specification.new()
+    s_dup_pad.symbols = "01234567"
+    s_dup_pad.padding = .Some(48u8) // '0'
+    assert (try s_dup_pad.encoding()) == .Err(.Duplicate { byte: 48u8 })
+
+    // 4. ExtraPadding (bit = 1, 2, 4 divide 8)
+    let s_ep: Specification = Specification.new()
+    s_ep.symbols = "0123456789abcdef"
+    s_ep.padding = .Some(61u8)
+    assert (try s_ep.encoding()) == .Err(.ExtraPadding)
+
+    // 5. WrapLength (>= 256)
+    let s_wl: Specification = BASE64.specification()
+    s_wl.wrap.width = 256u64
+    s_wl.wrap.separator = "\n"
+    assert (try s_wl.encoding()) == .Err(.WrapLength)
+
+    // 6. WrapWidth (not multiple of dec(bit))
+    let s_ww: Specification = BASE64.specification()
+    s_ww.wrap.width = 6u64
+    s_ww.wrap.separator = "\n"
+    assert (try s_ww.encoding()) == .Err(.WrapWidth { multiple: 4u8 })
+
+    let s_ww32: Specification = BASE32.specification()
+    s_ww32.wrap.width = 12u64
+    s_ww32.wrap.separator = "\n"
+    assert (try s_ww32.encoding()) == .Err(.WrapWidth { multiple: 8u8 })
+
+    // 7. FromTo length mismatch
+    let s_ft: Specification = HEXLOWER.specification()
+    s_ft.translate.from = "AB"
+    s_ft.translate.to = "a"
+    assert (try s_ft.encoding()) == .Err(.FromTo)
+
+    // 8. Undefined translate.to target
+    let s_un: Specification = HEXLOWER.specification()
+    s_un.translate.from = "Z"
+    s_un.translate.to = "z"
+    assert (try s_un.encoding()) == .Err(.Undefined { byte: 122u8 })
+
+    // Idempotent duplicate ignore & translate must SUCCEED
+    let s_ok: Specification = HEXLOWER.specification()
+    s_ok.ignore = "  \n\n"
+    s_ok.wrap.width = 4u64
+    s_ok.wrap.separator = "\n"
+    s_ok.translate.from = "AA"
+    s_ok.translate.to = "aa"
+    let e_ok: Encoding = s_ok.encoding()?
+    assert std.bytes.eq(e_ok.decode("AA \n 00")?.view_of(), [0xAAu8, 0x00u8])
+
+    // Chained translation ('X' -> 'A' -> 'a' fails unless 'A' -> 'a' came first!)
+    let s_chain: Specification = HEXLOWER.specification()
+    s_chain.translate.from = "AX"
+    s_chain.translate.to = "aA"
+    let e_chain: Encoding = s_chain.encoding()?
+    assert std.bytes.eq(e_chain.decode("AX")?.view_of(), [0xAAu8])
+
+    // Wrap disabled when width == 0 even if separator is non-empty
+    let s_nowrap: Specification = HEXLOWER.specification()
+    s_nowrap.wrap.width = 0u64
+    s_nowrap.wrap.separator = "ignored-when-width-zero"
+    assert s_nowrap.encoding()? == HEXLOWER
+}
+
+// ---------------------------------------------------------------------------
+// 6. encode_append & Streaming Encoder Parity
+// ---------------------------------------------------------------------------
+
+test "encode_append_and_streaming_encoder_all_chunk_sizes" {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
+    let i: u64 = 0u64
+    while i < 200u64 {
+        payload.push_byte(((i * 37u64 + 11u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    let src: [u8] = payload.view_of()
+
+    // encode_append matches prefix + encode
+    let out: str = "Result: "
+    BASE64.encode_append("Hello world", mut out)
+    assert out == "Result: SGVsbG8gd29ybGQ="
+
+    let out_short: str = "Hex="
+    HEXLOWER.encode_append([0xABu8, 0xCDu8], mut out_short)
+    assert out_short == "Hex=abcd"
+
+    // Streaming Encoder across chunk sizes [1, 2, 3, 5, 7, 13, 57, 64] on multiple encodings
+    let encs: Vec<Encoding> = [HEXLOWER, BASE32, BASE64, BASE64URL_NOPAD, BASE64_MIME]
+    let steps: [u64; 8] = [1u64, 2u64, 3u64, 5u64, 7u64, 13u64, 57u64, 64u64]
+    let ei: u64 = 0u64
+    while ei < encs.len() {
+        let enc: Encoding = encs[ei].clone()
+        let expected: str = enc.encode(src)
+        let si: u64 = 0u64
+        while si < 8u64 {
+            let chunk: u64 = steps[si]
+            let s_out: str = ""
+            let b_out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let st1: Encoder = enc.new_encoder()
+            let st2: Encoder = enc.new_encoder()
+            let pos: u64 = 0u64
+            while pos < src.len() {
+                let end: u64 = if pos + chunk < src.len() { pos + chunk } else { src.len() }
+                st1.append(src[pos..end], mut s_out)
+                st2.append_bytes(src[pos..end], mut b_out)
+                pos = end
+            }
+            st1.finalize(mut s_out)
+            st2.finalize_bytes(mut b_out)
+            assert s_out == expected
+            assert std.bytes.eq(b_out.view_of(), expected)
+            si += 1u64
+        }
+        ei += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Exhaustive SIMD Boundary Sweeps (Lengths 0..=130 + Large Buffers + Error Offsets)
+// ---------------------------------------------------------------------------
+
+test "simd_boundary_sweep_lengths_0_to_130_all_18_builtins" {
+    let raw: [u8; 130] = [0u8; 130]
+    let k: u64 = 0u64
+    while k < 130u64 {
+        raw[k] = ((k * 73u64 + 19u64) & 0xFFu64).to_u8()
+        k += 1u64
+    }
+
+    let list: Vec<Encoding> = all_builtins()
+    let checked: u64 = 0u64
+    let ei: u64 = 0u64
+    while ei < list.len() {
+        let enc: Encoding = list[ei].clone()
+        let len: u64 = 0u64
+        while len <= 130u64 {
+            assert_roundtrip_and_general_parity(enc, raw[0u64..len])
+            checked += 1u64
+            len += 1u64
+        }
+        ei += 1u64
+    }
+    assert checked == 18u64 * 131u64
+}
+
+test "simd_large_chunks_256_to_4100_all_18_builtins" {
+    let sizes: [u64; 6] = [255u64, 256u64, 257u64, 513u64, 1024u64, 4100u64]
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4100u64)
+    let i: u64 = 0u64
+    while i < 4100u64 {
+        raw.push_byte(((i * 197u64 + 43u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    let list: Vec<Encoding> = all_builtins()
+    let checked: u64 = 0u64
+    let ei: u64 = 0u64
+    while ei < list.len() {
+        let enc: Encoding = list[ei].clone()
+        let si: u64 = 0u64
+        while si < 6u64 {
+            assert_roundtrip_and_general_parity(enc, raw.view_range(0u64, sizes[si]))
+            checked += 1u64
+            si += 1u64
+        }
+        ei += 1u64
+    }
+    // Also inject an error deep inside a 4100-byte SIMD bulk chunk to verify exact rollback & DecodePartial
+    let big_b64: Vec<u8> = std.bytes.of_str(BASE64.encode(raw.view_of()))
+    big_b64[2503u64] = 33u8
+    assert_decode_mut_parity(BASE64, big_b64.view_of())
+
+    let big_hex: Vec<u8> = std.bytes.of_str(HEXLOWER.encode(raw.view_of()))
+    big_hex[3001u64] = 90u8
+    assert_decode_mut_parity(HEXLOWER, big_hex.view_of())
+
+    let big_b32: Vec<u8> = std.bytes.of_str(BASE32.encode(raw.view_of()))
+    big_b32[2999u64] = 33u8
+    assert_decode_mut_parity(BASE32, big_b32.view_of())
+
+    assert checked == 18u64 * 6u64
+}
+
+test "simd_error_injection_every_offset_matches_general_engine" {
+    // 67 bytes produces SIMD-sized outputs for Hex (134B), Base32 (112B), Base64 (92B), MIME (94B)
+    let raw: [u8; 67] = [0u8; 67]
+    let i: u64 = 0u64
+    while i < 67u64 {
+        raw[i] = ((i * 53u64 + 7u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    let encs: Vec<Encoding> = [
+        HEXLOWER, HEXUPPER, HEXLOWER_PERMISSIVE,
+        BASE32, BASE32_NOPAD, BASE32_NOPAD_NOCASE, BASE32HEX, BASE32_DNSSEC, BASE32_DNSCURVE,
+        BASE64, BASE64_NOPAD, BASE64URL, BASE64URL_NOPAD, BASE64_MIME, BASE64_MIME_PERMISSIVE,
+    ]
+    let bad_bytes: [u8; 4] = [33u8, 61u8, 10u8, 0xFFu8] // '!', '=', '\n', non-ASCII
+    let checked: u64 = 0u64
+    let ei: u64 = 0u64
+    while ei < encs.len() {
+        let enc: Encoding = encs[ei].clone()
+        let base_str: str = enc.encode(raw)
+        let n: u64 = base_str.len()
+        let pos: u64 = 0u64
+        while pos < n {
+            let mut_bytes: Vec<u8> = std.bytes.of_str(base_str)
+            mut_bytes[pos] = bad_bytes[pos & 3u64]
+            assert_decode_mut_parity(enc, mut_bytes.view_of())
+            checked += 1u64
+            pos += 1u64
+        }
+        ei += 1u64
+    }
+    assert checked > 1500u64
+}

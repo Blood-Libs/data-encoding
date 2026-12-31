@@ -1,0 +1,1820 @@
+/// Blazing-fast zero-allocation SIMD (`u8x32` / `u8x16`) and unrolled SWAR/LUT
+/// hot paths for Hex, Base32, Base32Hex, Base32 DNSSEC/DNSCurve/Visual,
+/// Base64, Base64URL, and Base64 MIME (76-char CRLF).
+namespace data_encoding
+
+// ---------------------------------------------------------------------------
+// SIMD Mode Constants
+// ---------------------------------------------------------------------------
+
+priv const HEX_DEC_LOWER: u8 = 0u8
+priv const HEX_DEC_UPPER: u8 = 1u8
+priv const HEX_DEC_PERM: u8 = 2u8
+
+priv const B32_ALPHA_STD: u8 = 0u8
+priv const B32_ALPHA_HEX: u8 = 1u8
+priv const B32_ALPHA_DNSSEC: u8 = 2u8
+
+priv const B32_DEC_STD: u8 = 0u8
+priv const B32_DEC_STD_NOCASE: u8 = 1u8
+priv const B32_DEC_HEX: u8 = 2u8
+priv const B32_DEC_HEX_NOCASE: u8 = 3u8
+
+// ---------------------------------------------------------------------------
+// Zero-Cost SROA-Friendly SIMD Bitcast & Exact Tail Store Helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn u8x32_to_u32x8(v: simd<u8, 32>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u8x32.store(v, mut t, 0u64)
+    std.simd.u32x8.load(t, 0u64)
+}
+
+@inline(always)
+priv fn u32x8_to_u8x32(v: simd<u32, 8>) -> simd<u8, 32> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u32x8.store(v, mut t, 0u64)
+    std.simd.u8x32.load(t, 0u64)
+}
+
+@inline(always)
+priv fn u8x32_to_u16x16(v: simd<u8, 32>) -> simd<u16, 16> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u8x32.store(v, mut t, 0u64)
+    std.simd.u16x16.load(t, 0u64)
+}
+
+@inline(always)
+priv fn u16x16_to_u8x32(v: simd<u16, 16>) -> simd<u8, 32> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u16x16.store(v, mut t, 0u64)
+    std.simd.u8x32.load(t, 0u64)
+}
+
+@inline(always)
+priv fn u16x16_to_u32x8(v: simd<u16, 16>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u16x16.store(v, mut t, 0u64)
+    std.simd.u32x8.load(t, 0u64)
+}
+
+@inline(always)
+priv fn u8x16_to_u32x4(v: simd<u8, 16>) -> simd<u32, 4> {
+    let t: [u8; 16] = [0u8; 16]
+    std.simd.u8x16.store(v, mut t, 0u64)
+    std.simd.u32x4.load(t, 0u64)
+}
+
+@inline(always)
+priv fn u32x4_to_u8x16(v: simd<u32, 4>) -> simd<u8, 16> {
+    let t: [u8; 16] = [0u8; 16]
+    std.simd.u32x4.store(v, mut t, 0u64)
+    std.simd.u8x16.load(t, 0u64)
+}
+
+@inline(always)
+priv fn u8x16_join(lo: simd<u8, 16>, hi: simd<u8, 16>) -> simd<u8, 32> {
+    let a: simd<u32, 4> = u8x16_to_u32x4(lo)
+    let b: simd<u32, 4> = u8x16_to_u32x4(hi)
+    u32x8_to_u8x32(std.simd.u32x8.from_array([
+        std.simd.u32x4.lane(a, 0u64), std.simd.u32x4.lane(a, 1u64),
+        std.simd.u32x4.lane(a, 2u64), std.simd.u32x4.lane(a, 3u64),
+        std.simd.u32x4.lane(b, 0u64), std.simd.u32x4.lane(b, 1u64),
+        std.simd.u32x4.lane(b, 2u64), std.simd.u32x4.lane(b, 3u64),
+    ]))
+}
+
+@inline(always)
+priv fn u8x32_split(v: simd<u8, 32>) -> (simd<u8, 16>, simd<u8, 16>) {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u8x32.store(v, mut t, 0u64)
+    (std.simd.u8x16.load(t, 0u64), std.simd.u8x16.load(t, 16u64))
+}
+
+@inline(always)
+priv fn store_lo12(v: simd<u8, 16>, mut dst: [u8], at: u64) {
+    let t: [u8; 16] = [0u8; 16]
+    std.simd.u8x16.store(v, mut t, 0u64)
+    std.bytes.store_u64_le_slice(mut dst, at, std.bytes.load_u64_le(t, 0u64))
+    std.bytes.store_u32_le_slice(mut dst, at + 8u64, std.bytes.load_u32_le(t, 8u64))
+}
+
+@inline(always)
+priv fn store_lo10(v: simd<u8, 16>, mut dst: [u8], at: u64) {
+    let t: [u8; 16] = [0u8; 16]
+    std.simd.u8x16.store(v, mut t, 0u64)
+    std.bytes.store_u64_le_slice(mut dst, at, std.bytes.load_u64_le(t, 0u64))
+    std.bytes.store_u16_le_slice(mut dst, at + 8u64, std.bytes.load_u16_le(t, 8u64))
+}
+
+// ---------------------------------------------------------------------------
+// 1. Hexadecimal SIMD (`u8x32` / `u8x16`) — Encode & Decode (Strict + Permissive)
+// ---------------------------------------------------------------------------
+
+priv const HEX_LUT_LOWER16: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+]
+priv const HEX_LUT_UPPER16: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+]
+priv const HEX_LUT_LOWER32: [u8; 32] = std.bytes.repeat_lut16_to_32(HEX_LUT_LOWER16)
+priv const HEX_LUT_UPPER32: [u8; 32] = std.bytes.repeat_lut16_to_32(HEX_LUT_UPPER16)
+
+priv const HEX_ZIP_EVEN_LO16: [u8; 16] = [0u8, 0x80u8, 1u8, 0x80u8, 2u8, 0x80u8, 3u8, 0x80u8, 4u8, 0x80u8, 5u8, 0x80u8, 6u8, 0x80u8, 7u8, 0x80u8]
+priv const HEX_ZIP_ODD_LO16: [u8; 16] = [0x80u8, 0u8, 0x80u8, 1u8, 0x80u8, 2u8, 0x80u8, 3u8, 0x80u8, 4u8, 0x80u8, 5u8, 0x80u8, 6u8, 0x80u8, 7u8]
+priv const HEX_ZIP_EVEN_HI16: [u8; 16] = [8u8, 0x80u8, 9u8, 0x80u8, 10u8, 0x80u8, 11u8, 0x80u8, 12u8, 0x80u8, 13u8, 0x80u8, 14u8, 0x80u8, 15u8, 0x80u8]
+priv const HEX_ZIP_ODD_HI16: [u8; 16] = [0x80u8, 8u8, 0x80u8, 9u8, 0x80u8, 10u8, 0x80u8, 11u8, 0x80u8, 12u8, 0x80u8, 13u8, 0x80u8, 14u8, 0x80u8, 15u8]
+priv const HEX_ZIP_EVEN_LO32: [u8; 32] = std.bytes.repeat_lut16_to_32(HEX_ZIP_EVEN_LO16)
+priv const HEX_ZIP_ODD_LO32: [u8; 32] = std.bytes.repeat_lut16_to_32(HEX_ZIP_ODD_LO16)
+priv const HEX_ZIP_EVEN_HI32: [u8; 32] = std.bytes.repeat_lut16_to_32(HEX_ZIP_EVEN_HI16)
+priv const HEX_ZIP_ODD_HI32: [u8; 32] = std.bytes.repeat_lut16_to_32(HEX_ZIP_ODD_HI16)
+
+@inline(always)
+@overflow(wrap)
+priv fn enc_hex_vec32(raw: simd<u8, 32>, lut: simd<u8, 32>) -> (simd<u8, 32>, simd<u8, 32>) {
+    let w: simd<u32, 8> = u8x32_to_u32x8(raw)
+    let p: simd<u8, 32> = u32x8_to_u8x32(std.simd.u32x8.from_array([
+        std.simd.u32x8.lane(w, 0u64), std.simd.u32x8.lane(w, 1u64),
+        std.simd.u32x8.lane(w, 4u64), std.simd.u32x8.lane(w, 5u64),
+        std.simd.u32x8.lane(w, 2u64), std.simd.u32x8.lane(w, 3u64),
+        std.simd.u32x8.lane(w, 6u64), std.simd.u32x8.lane(w, 7u64),
+    ]))
+    let hi: simd<u8, 32> = std.simd.u8x32.swizzle(lut, p >> std.simd.u8x32.splat(4u8))
+    let lo: simd<u8, 32> = std.simd.u8x32.swizzle(lut, p & std.simd.u8x32.splat(15u8))
+    let o0: simd<u8, 32> = std.simd.u8x32.swizzle(hi, std.simd.u8x32.from_array(HEX_ZIP_EVEN_LO32))
+        | std.simd.u8x32.swizzle(lo, std.simd.u8x32.from_array(HEX_ZIP_ODD_LO32))
+    let o1: simd<u8, 32> = std.simd.u8x32.swizzle(hi, std.simd.u8x32.from_array(HEX_ZIP_EVEN_HI32))
+        | std.simd.u8x32.swizzle(lo, std.simd.u8x32.from_array(HEX_ZIP_ODD_HI32))
+    (o0, o1)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn enc_hex_vec16(v: simd<u8, 16>, lut: simd<u8, 16>) -> (simd<u8, 16>, simd<u8, 16>) {
+    let hi: simd<u8, 16> = std.simd.u8x16.swizzle(lut, v >> std.simd.u8x16.splat(4u8))
+    let lo: simd<u8, 16> = std.simd.u8x16.swizzle(lut, v & std.simd.u8x16.splat(15u8))
+    let o0: simd<u8, 16> = std.simd.u8x16.swizzle(hi, std.simd.u8x16.from_array(HEX_ZIP_EVEN_LO16))
+        | std.simd.u8x16.swizzle(lo, std.simd.u8x16.from_array(HEX_ZIP_ODD_LO16))
+    let o1: simd<u8, 16> = std.simd.u8x16.swizzle(hi, std.simd.u8x16.from_array(HEX_ZIP_EVEN_HI16))
+        | std.simd.u8x16.swizzle(lo, std.simd.u8x16.from_array(HEX_ZIP_ODD_HI16))
+    (o0, o1)
+}
+
+@overflow(wrap)
+priv fn enc_hex_simd(input: [u8], mut output: [u8], upper: bool) {
+    let len: u64 = input.len()
+    let i: u64 = 0u64
+    if len >= 32u64 {
+        let lut: simd<u8, 32> = std.simd.u8x32.from_array(if upper { HEX_LUT_UPPER32 } else { HEX_LUT_LOWER32 })
+        while i + 2048u64 <= len {
+            let i0: u64 = i
+            let di0: u64 = i << 1u64
+            if i0 <= input.len() && input.len() - i0 >= 2048u64 && di0 <= output.len() && output.len() - di0 >= 4096u64 {
+                for c0: u64 in 0u64..16u64 {
+                    let bi: u64 = i0 + c0 * 128u64
+                    let di: u64 = di0 + c0 * 256u64
+                    let (a0, a1) = enc_hex_vec32(std.simd.u8x32.load(input, bi), lut)
+                    let (b0, b1) = enc_hex_vec32(std.simd.u8x32.load(input, bi + 32u64), lut)
+                    std.simd.u8x32.store(a0, mut output, di)
+                    std.simd.u8x32.store(a1, mut output, di + 32u64)
+                    std.simd.u8x32.store(b0, mut output, di + 64u64)
+                    std.simd.u8x32.store(b1, mut output, di + 96u64)
+                    let (c2, c3) = enc_hex_vec32(std.simd.u8x32.load(input, bi + 64u64), lut)
+                    let (d0, d1) = enc_hex_vec32(std.simd.u8x32.load(input, bi + 96u64), lut)
+                    std.simd.u8x32.store(c2, mut output, di + 128u64)
+                    std.simd.u8x32.store(c3, mut output, di + 160u64)
+                    std.simd.u8x32.store(d0, mut output, di + 192u64)
+                    std.simd.u8x32.store(d1, mut output, di + 224u64)
+                }
+                i += 2048u64
+            } else {
+                break
+            }
+        }
+        while i + 256u64 <= len {
+            let i0: u64 = i
+            let di0: u64 = i << 1u64
+            if i0 <= input.len() && input.len() - i0 >= 256u64 && di0 <= output.len() && output.len() - di0 >= 512u64 {
+                for c0: u64 in 0u64..4u64 {
+                    let bi: u64 = i0 + c0 * 64u64
+                    let di: u64 = di0 + c0 * 128u64
+                    let (a0, a1) = enc_hex_vec32(std.simd.u8x32.load(input, bi), lut)
+                    let (b0, b1) = enc_hex_vec32(std.simd.u8x32.load(input, bi + 32u64), lut)
+                    std.simd.u8x32.store(a0, mut output, di)
+                    std.simd.u8x32.store(a1, mut output, di + 32u64)
+                    std.simd.u8x32.store(b0, mut output, di + 64u64)
+                    std.simd.u8x32.store(b1, mut output, di + 96u64)
+                }
+                i += 256u64
+            } else {
+                break
+            }
+        }
+        while i + 32u64 <= len {
+            let i0: u64 = i
+            let di0: u64 = i << 1u64
+            if i0 <= input.len() && input.len() - i0 >= 32u64 && di0 <= output.len() && output.len() - di0 >= 64u64 {
+                let (o0, o1) = enc_hex_vec32(std.simd.u8x32.load(input, i0), lut)
+                std.simd.u8x32.store(o0, mut output, di0)
+                std.simd.u8x32.store(o1, mut output, di0 + 32u64)
+                i += 32u64
+            } else {
+                break
+            }
+        }
+    }
+    if len - i >= 16u64 {
+        let i0: u64 = i
+        let di0: u64 = i << 1u64
+        if i0 <= input.len() && input.len() - i0 >= 16u64 && di0 <= output.len() && output.len() - di0 >= 32u64 {
+            let lut16: simd<u8, 16> = std.simd.u8x16.from_array(if upper { HEX_LUT_UPPER16 } else { HEX_LUT_LOWER16 })
+            let (o0, o1) = enc_hex_vec16(std.simd.u8x16.load(input, i0), lut16)
+            std.simd.u8x16.store(o0, mut output, di0)
+            std.simd.u8x16.store(o1, mut output, di0 + 16u64)
+            i += 16u64
+        }
+    }
+    let sym_base: u64 = if upper { 16u64 } else { 0u64 }
+    let at: u64 = i << 1u64
+    while i < len {
+        let b: u64 = input[i].to_u64()
+        output[at] = BUILTIN_SYMS[sym_base + (b >> 4u64)]
+        output[at + 1u64] = BUILTIN_SYMS[sym_base + (b & 15u64)]
+        i += 1u64
+        at += 2u64
+    }
+}
+
+/// Validates and converts 32 ASCII hex bytes under `mode` (`HEX_DEC_LOWER`, `HEX_DEC_UPPER`,
+/// or `HEX_DEC_PERM`) into `(nibbles_0_to_15, err_mask)` using pure branchless SIMD ALU ops.
+@inline(always)
+@overflow(wrap)
+priv fn dec_hex_vec32(
+    v: simd<u8, 32>,
+    mode: u8,
+    c208: simd<u8, 32>,
+    c32: simd<u8, 32>,
+    c_let: simd<u8, 32>,
+    c9: simd<u8, 32>,
+    c5: simd<u8, 32>,
+    c10: simd<u8, 32>,
+) -> (simd<u8, 32>, simd<u8, 32>) {
+    let d: simd<u8, 32> = v + c208
+    let l: simd<u8, 32> = if mode == HEX_DEC_PERM {
+        (d | c32) + c_let
+    } else {
+        v + c_let
+    }
+    let err: simd<u8, 32> = std.simd.u8x32.min(std.simd.u8x32.sat_sub(d, c9), std.simd.u8x32.sat_sub(l, c5))
+    (std.simd.u8x32.min(d, std.simd.u8x32.sat_add(l, c10)), err)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pack_hex_nibs32(n0: simd<u8, 32>, n1: simd<u8, 32>, mul: simd<u16, 16>) -> simd<u8, 32> {
+    let a: [u16; 16] = std.simd.u16x16.to_array((u8x32_to_u16x16(n0) * mul) >> std.simd.u16x16.splat(8u16))
+    let b: [u16; 16] = std.simd.u16x16.to_array((u8x32_to_u16x16(n1) * mul) >> std.simd.u16x16.splat(8u16))
+    std.simd.u8x32.from_array([
+        a[0u64].to_u8(), a[1u64].to_u8(), a[2u64].to_u8(), a[3u64].to_u8(),
+        a[4u64].to_u8(), a[5u64].to_u8(), a[6u64].to_u8(), a[7u64].to_u8(),
+        a[8u64].to_u8(), a[9u64].to_u8(), a[10u64].to_u8(), a[11u64].to_u8(),
+        a[12u64].to_u8(), a[13u64].to_u8(), a[14u64].to_u8(), a[15u64].to_u8(),
+        b[0u64].to_u8(), b[1u64].to_u8(), b[2u64].to_u8(), b[3u64].to_u8(),
+        b[4u64].to_u8(), b[5u64].to_u8(), b[6u64].to_u8(), b[7u64].to_u8(),
+        b[8u64].to_u8(), b[9u64].to_u8(), b[10u64].to_u8(), b[11u64].to_u8(),
+        b[12u64].to_u8(), b[13u64].to_u8(), b[14u64].to_u8(), b[15u64].to_u8(),
+    ])
+}
+
+@overflow(wrap)
+priv fn dec_hex_bulk(input: [u8], mut output: [u8], half: u64, mode: u8) -> u64 {
+    if input.len() < 32u64 {
+        return 0u64
+    }
+    let c208: simd<u8, 32> = std.simd.u8x32.splat(208u8)
+    let c32: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+    let c_let_val: u8 = if mode == HEX_DEC_PERM {
+        207u8
+    } else if mode == HEX_DEC_UPPER {
+        191u8
+    } else {
+        159u8
+    }
+    let c_let: simd<u8, 32> = std.simd.u8x32.splat(c_let_val)
+    let c9: simd<u8, 32> = std.simd.u8x32.splat(9u8)
+    let c5: simd<u8, 32> = std.simd.u8x32.splat(5u8)
+    let c10: simd<u8, 32> = std.simd.u8x32.splat(10u8)
+    let zero: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+    let mul: simd<u16, 16> = std.simd.u16x16.splat(4097u16 + (input[1u64] >> 7u8).to_u16())
+    let i: u64 = 0u64
+
+    while i + 2048u64 <= half {
+        let i0: u64 = i
+        let si0: u64 = i << 1u64
+        if si0 <= input.len() && input.len() - si0 >= 4096u64 && i0 <= output.len() && output.len() - i0 >= 2048u64 {
+            let bad0: simd<u8, 32> = zero
+            let bad1: simd<u8, 32> = zero
+            for c0: u64 in 0u64..32u64 {
+                let bi: u64 = si0 + c0 * 128u64
+                let oi: u64 = i0 + c0 * 64u64
+                let (n0, e0) = dec_hex_vec32(std.simd.u8x32.load(input, bi), mode, c208, c32, c_let, c9, c5, c10)
+                let (n1, e1) = dec_hex_vec32(std.simd.u8x32.load(input, bi + 32u64), mode, c208, c32, c_let, c9, c5, c10)
+                let (n2, e2) = dec_hex_vec32(std.simd.u8x32.load(input, bi + 64u64), mode, c208, c32, c_let, c9, c5, c10)
+                let (n3, e3) = dec_hex_vec32(std.simd.u8x32.load(input, bi + 96u64), mode, c208, c32, c_let, c9, c5, c10)
+                bad0 = bad0 | (e0 | e1)
+                bad1 = bad1 | (e2 | e3)
+                std.simd.u8x32.store(pack_hex_nibs32(n0, n1, mul), mut output, oi)
+                std.simd.u8x32.store(pack_hex_nibs32(n2, n3, mul), mut output, oi + 32u64)
+            }
+            if ((bad0 | bad1) != zero).bitmask() != 0u32 {
+                return i0
+            }
+            i += 2048u64
+        } else {
+            break
+        }
+    }
+    while i + 256u64 <= half {
+        let i0: u64 = i
+        let si0: u64 = i << 1u64
+        if si0 <= input.len() && input.len() - si0 >= 512u64 && i0 <= output.len() && output.len() - i0 >= 256u64 {
+            for c0: u64 in 0u64..8u64 {
+                let bi: u64 = si0 + c0 * 64u64
+                let (n0, e0) = dec_hex_vec32(std.simd.u8x32.load(input, bi), mode, c208, c32, c_let, c9, c5, c10)
+                let (n1, e1) = dec_hex_vec32(std.simd.u8x32.load(input, bi + 32u64), mode, c208, c32, c_let, c9, c5, c10)
+                if ((e0 | e1) != zero).bitmask() != 0u32 {
+                    return i0 + c0 * 32u64
+                }
+                std.simd.u8x32.store(pack_hex_nibs32(n0, n1, mul), mut output, i0 + c0 * 32u64)
+            }
+            i += 256u64
+        } else {
+            break
+        }
+    }
+    while i + 32u64 <= half {
+        let i0: u64 = i
+        let si0: u64 = i << 1u64
+        if si0 <= input.len() && input.len() - si0 >= 64u64 && i0 <= output.len() && output.len() - i0 >= 32u64 {
+            let (n0, e0) = dec_hex_vec32(std.simd.u8x32.load(input, si0), mode, c208, c32, c_let, c9, c5, c10)
+            let (n1, e1) = dec_hex_vec32(std.simd.u8x32.load(input, si0 + 32u64), mode, c208, c32, c_let, c9, c5, c10)
+            if ((e0 | e1) != zero).bitmask() != 0u32 {
+                return i0
+            }
+            std.simd.u8x32.store(pack_hex_nibs32(n0, n1, mul), mut output, i0)
+            i += 32u64
+        } else {
+            break
+        }
+    }
+    if half - i >= 16u64 {
+        let i0: u64 = i
+        let si0: u64 = i << 1u64
+        if si0 <= input.len() && input.len() - si0 >= 32u64 && i0 <= output.len() && output.len() - i0 >= 16u64 {
+            let (n0, e0) = dec_hex_vec32(std.simd.u8x32.load(input, si0), mode, c208, c32, c_let, c9, c5, c10)
+            if (e0 != zero).bitmask() != 0u32 {
+                return i0
+            }
+            let (lo16, _) = u8x32_split(pack_hex_nibs32(n0, n0, mul))
+            std.simd.u8x16.store(lo16, mut output, i0)
+            i += 16u64
+        }
+    }
+    i
+}
+
+@overflow(wrap)
+priv fn dec_hex_simd(
+    input: [u8],
+    mut output: [u8],
+    mode: u8,
+    val_off: u64,
+) -> u64 fails { DecodePartial } {
+    let half: u64 = output.len()
+    let done: u64 = if half >= 16u64 { dec_hex_bulk(input, mut output, half, mode) } else { 0u64 }
+    let i: u64 = done
+    while i < half {
+        let si: u64 = i << 1u64
+        let hi: u8 = BUILTIN_VALS[val_off + input[si].to_u64()]
+        if hi >= 16u8 {
+            fail DecodePartial {
+                read: si,
+                written: i,
+                error: DecodeError { position: si, kind: .Symbol },
+            }
+        }
+        let lo: u8 = BUILTIN_VALS[val_off + input[si + 1u64].to_u64()]
+        if lo >= 16u8 {
+            fail DecodePartial {
+                read: si,
+                written: i,
+                error: DecodeError { position: si + 1u64, kind: .Symbol },
+            }
+        }
+        output[i] = (hi << 4u8) | lo
+        i += 1u64
+    }
+    half
+}
+
+// ---------------------------------------------------------------------------
+// 2. Base32 SIMD (`u8x32` / `u8x16`) + Unrolled 5B<->8B LUT Kernels
+// ---------------------------------------------------------------------------
+
+priv const B32_ENC_SHUF16: [u8; 16] = [1u8, 0u8, 2u8, 1u8, 3u8, 2u8, 4u8, 3u8, 6u8, 5u8, 7u8, 6u8, 8u8, 7u8, 9u8, 8u8]
+priv const B32_ENC_SHUF32_JOIN: [u8; 32] = std.bytes.repeat_lut16_to_32(B32_ENC_SHUF16)
+priv const B32_ENC_SHUF32_OFF6: [u8; 32] = [
+    7u8, 6u8, 8u8, 7u8, 9u8, 8u8, 10u8, 9u8, 12u8, 11u8, 13u8, 12u8, 14u8, 13u8, 15u8, 14u8,
+    1u8, 0u8, 2u8, 1u8, 3u8, 2u8, 4u8, 3u8, 6u8, 5u8, 7u8, 6u8, 8u8, 7u8, 9u8, 8u8,
+]
+priv const B32_ENC_SHUF16_4: [u8; 16] = [3u8, 2u8, 1u8, 0u8, 4u8, 4u8, 3u8, 2u8, 8u8, 7u8, 6u8, 5u8, 9u8, 9u8, 8u8, 7u8]
+priv const B32_ENC_SHL4: [u32; 4] = [0u32, 4u32, 0u32, 4u32]
+priv const B32_ENC_PAIR16: [bool; 16] = [true, true, false, false, true, true, false, false, true, true, false, false, true, true, false, false]
+priv const B32_ENC_EVEN16: [bool; 16] = [true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false]
+priv const B32_ENC_MASK1: [u16; 16] = [0xf800u16, 0x3e00u16, 0x0f80u16, 0x03e0u16, 0xf800u16, 0x3e00u16, 0x0f80u16, 0x03e0u16, 0xf800u16, 0x3e00u16, 0x0f80u16, 0x03e0u16, 0xf800u16, 0x3e00u16, 0x0f80u16, 0x03e0u16]
+priv const B32_ENC_MASK2: [u16; 16] = [0x07c0u16, 0x01f0u16, 0x007cu16, 0x001fu16, 0x07c0u16, 0x01f0u16, 0x007cu16, 0x001fu16, 0x07c0u16, 0x01f0u16, 0x007cu16, 0x001fu16, 0x07c0u16, 0x01f0u16, 0x007cu16, 0x001fu16]
+priv const B32_ENC_MULLO: [u16; 16] = [0x0004u16, 0x0010u16, 0x0040u16, 0x0100u16, 0x0004u16, 0x0010u16, 0x0040u16, 0x0100u16, 0x0004u16, 0x0010u16, 0x0040u16, 0x0100u16, 0x0004u16, 0x0010u16, 0x0040u16, 0x0100u16]
+
+priv const B32_DEC_PACK_HI16: [u8; 16] = [2u8, 1u8, 0u8, 128u8, 128u8, 10u8, 9u8, 8u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8]
+priv const B32_DEC_PACK_LO16: [u8; 16] = [128u8, 128u8, 6u8, 5u8, 4u8, 128u8, 128u8, 14u8, 13u8, 12u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8]
+priv const B32_DEC_PACK_HI32: [u8; 32] = std.bytes.repeat_lut16_to_32(B32_DEC_PACK_HI16)
+priv const B32_DEC_PACK_LO32: [u8; 32] = std.bytes.repeat_lut16_to_32(B32_DEC_PACK_LO16)
+
+@inline(always)
+@overflow(wrap)
+priv fn enc_b32_block20(
+    v: simd<u8, 32>,
+    shuf: simd<u8, 32>,
+    m1: simd<u16, 16>,
+    m2: simd<u16, 16>,
+    ml: simd<u16, 16>,
+    pair: simd<bool, 16>,
+    even: simd<bool, 16>,
+    m1f: simd<u16, 16>,
+    thresh: simd<u8, 32>,
+    add_lo: simd<u8, 32>,
+    add_hi: simd<u8, 32>,
+) -> simd<u8, 32> {
+    let g: simd<u16, 16> = u8x32_to_u16x16(std.simd.u8x32.swizzle(v, shuf))
+    let s5: simd<u16, 16> = (g & m1) >> std.simd.u16x16.splat(5u16)
+    let s: simd<u16, 16> = std.simd.u16x16.select(pair, s5 >> std.simd.u16x16.splat(4u16), s5)
+    let te: simd<u16, 16> = std.simd.u16x16.select(even, s >> std.simd.u16x16.splat(2u16), s)
+    let to: simd<u16, 16> = (g & m2) * ml
+    let idx: simd<u8, 32> = u16x16_to_u8x32((te | to) & m1f)
+    idx + std.simd.u8x32.select(idx < thresh, add_lo, add_hi)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn enc_b32_block10(v: simd<u8, 16>, thresh: u8, add_lo: u8, add_hi: u8) -> simd<u8, 16> {
+    let e: simd<u32, 4> = u8x16_to_u32x4(std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array(B32_ENC_SHUF16_4)))
+        << std.simd.u32x4.from_array(B32_ENC_SHL4)
+    let t0: simd<u32, 4> = (e >> std.simd.u32x4.splat(27u32))
+        | ((e >> std.simd.u32x4.splat(14u32)) & std.simd.u32x4.splat(0x0000_1f00u32))
+    let t1: simd<u32, 4> = ((e >> std.simd.u32x4.splat(1u32)) & std.simd.u32x4.splat(0x001f_0000u32))
+        | ((e << std.simd.u32x4.splat(12u32)) & std.simd.u32x4.splat(0x1f00_0000u32))
+    let idx: simd<u8, 16> = u32x4_to_u8x16(t0 | t1)
+    idx + std.simd.u8x16.select(
+        idx < std.simd.u8x16.splat(thresh),
+        std.simd.u8x16.splat(add_lo),
+        std.simd.u8x16.splat(add_hi),
+    )
+}
+
+@overflow(wrap)
+priv fn enc_b32_bulk(bytes: [u8], groups: u64, mut dst: [u8], thresh_u: u8, add_lo_u: u8, add_hi_u: u8) -> u64 {
+    let g: u64 = 0u64
+    if groups >= 4u64 && bytes.len() >= 26u64 && dst.len() >= 32u64 {
+        let shuf0: simd<u8, 32> = std.simd.u8x32.from_array(B32_ENC_SHUF32_JOIN)
+        let shuf6: simd<u8, 32> = std.simd.u8x32.from_array(B32_ENC_SHUF32_OFF6)
+        let m1: simd<u16, 16> = std.simd.u16x16.from_array(B32_ENC_MASK1)
+        let m2: simd<u16, 16> = std.simd.u16x16.from_array(B32_ENC_MASK2)
+        let ml: simd<u16, 16> = std.simd.u16x16.from_array(B32_ENC_MULLO)
+            + std.simd.u16x16.splat((groups >> 63u64).to_u16())
+        let pair: simd<bool, 16> = std.simd.boolx16.from_array(B32_ENC_PAIR16)
+        let even: simd<bool, 16> = std.simd.boolx16.from_array(B32_ENC_EVEN16)
+        let m1f: simd<u16, 16> = std.simd.u16x16.splat(0x1f1fu16)
+        let thresh: simd<u8, 32> = std.simd.u8x32.splat(thresh_u)
+        let add_lo: simd<u8, 32> = std.simd.u8x32.splat(add_lo_u)
+        let add_hi: simd<u8, 32> = std.simd.u8x32.splat(add_hi_u)
+        std.simd.u8x32.store(
+            enc_b32_block20(
+                u8x16_join(std.simd.u8x16.load(bytes, 0u64), std.simd.u8x16.load(bytes, 10u64)),
+                shuf0, m1, m2, ml, pair, even, m1f, thresh, add_lo, add_hi,
+            ),
+            mut dst,
+            0u64,
+        )
+        g = 4u64
+        while g + 512u64 <= groups {
+            let bs0: u64 = g * 5u64 - 6u64
+            let di0: u64 = g * 8u64
+            if bs0 <= bytes.len() && bytes.len() - bs0 >= 2572u64 && di0 <= dst.len() && dst.len() - di0 >= 4096u64 {
+                for c0: u64 in 0u64..64u64 {
+                    let bi: u64 = bs0 + c0 * 40u64
+                    let di: u64 = di0 + c0 * 64u64
+                    std.simd.u8x32.store(enc_b32_block20(std.simd.u8x32.load(bytes, bi), shuf6, m1, m2, ml, pair, even, m1f, thresh, add_lo, add_hi), mut dst, di)
+                    std.simd.u8x32.store(enc_b32_block20(std.simd.u8x32.load(bytes, bi + 20u64), shuf6, m1, m2, ml, pair, even, m1f, thresh, add_lo, add_hi), mut dst, di + 32u64)
+                }
+                g += 512u64
+            } else {
+                break
+            }
+        }
+        while g + 32u64 <= groups {
+            let bs0: u64 = g * 5u64 - 6u64
+            let di0: u64 = g * 8u64
+            if bs0 <= bytes.len() && bytes.len() - bs0 >= 172u64 && di0 <= dst.len() && dst.len() - di0 >= 256u64 {
+                for c0: u64 in 0u64..4u64 {
+                    let bi: u64 = bs0 + c0 * 40u64
+                    let di: u64 = di0 + c0 * 64u64
+                    std.simd.u8x32.store(enc_b32_block20(std.simd.u8x32.load(bytes, bi), shuf6, m1, m2, ml, pair, even, m1f, thresh, add_lo, add_hi), mut dst, di)
+                    std.simd.u8x32.store(enc_b32_block20(std.simd.u8x32.load(bytes, bi + 20u64), shuf6, m1, m2, ml, pair, even, m1f, thresh, add_lo, add_hi), mut dst, di + 32u64)
+                }
+                g += 32u64
+            } else {
+                break
+            }
+        }
+        while g + 4u64 <= groups {
+            let bs0: u64 = g * 5u64 - 6u64
+            let di0: u64 = g * 8u64
+            if bs0 <= bytes.len() && bytes.len() - bs0 >= 32u64 && di0 <= dst.len() && dst.len() - di0 >= 32u64 {
+                std.simd.u8x32.store(enc_b32_block20(std.simd.u8x32.load(bytes, bs0), shuf6, m1, m2, ml, pair, even, m1f, thresh, add_lo, add_hi), mut dst, di0)
+                g += 4u64
+            } else {
+                break
+            }
+        }
+    }
+    while g + 2u64 <= groups {
+        let si: u64 = g * 5u64
+        let di: u64 = g * 8u64
+        if si <= bytes.len() && bytes.len() - si >= 16u64 && di <= dst.len() && dst.len() - di >= 16u64 {
+            std.simd.u8x16.store(enc_b32_block10(std.simd.u8x16.load(bytes, si), thresh_u, add_lo_u, add_hi_u), mut dst, di)
+            g += 2u64
+        } else {
+            break
+        }
+    }
+    g
+}
+
+@overflow(wrap)
+priv fn enc_b32_simd(input: [u8], mut output: [u8], alpha: u8, pad_byte: u8) {
+    let len: u64 = input.len()
+    let groups: u64 = len / 5u64
+    let rest: u64 = len - groups * 5u64
+
+    let thresh_u: u8 = if alpha == B32_ALPHA_STD { 26u8 } else { 10u8 }
+    let add_lo_u: u8 = if alpha == B32_ALPHA_STD { 65u8 } else { 48u8 }
+    let add_hi_u: u8 = if alpha == B32_ALPHA_STD {
+        24u8
+    } else if alpha == B32_ALPHA_HEX {
+        55u8
+    } else {
+        87u8
+    }
+    let sym_base: u64 = if alpha == B32_ALPHA_STD {
+        32u64
+    } else if alpha == B32_ALPHA_HEX {
+        64u64
+    } else {
+        96u64
+    }
+
+    let done: u64 = if groups >= 2u64 && len >= 16u64 {
+        enc_b32_bulk(input, groups, mut output, thresh_u, add_lo_u, add_hi_u)
+    } else {
+        0u64
+    }
+
+    let g: u64 = done
+    while g < groups {
+        let si: u64 = g * 5u64
+        let di: u64 = g * 8u64
+        let b0: u8 = input[si]
+        let b1: u8 = input[si + 1u64]
+        let b2: u8 = input[si + 2u64]
+        let b3: u8 = input[si + 3u64]
+        let b4: u8 = input[si + 4u64]
+        output[di] = BUILTIN_SYMS[sym_base + (b0 >> 3u8).to_u64()]
+        output[di + 1u64] = BUILTIN_SYMS[sym_base + (((b0 & 7u8) << 2u8) | (b1 >> 6u8)).to_u64()]
+        output[di + 2u64] = BUILTIN_SYMS[sym_base + ((b1 >> 1u8) & 31u8).to_u64()]
+        output[di + 3u64] = BUILTIN_SYMS[sym_base + (((b1 & 1u8) << 4u8) | (b2 >> 4u8)).to_u64()]
+        output[di + 4u64] = BUILTIN_SYMS[sym_base + (((b2 & 15u8) << 1u8) | (b3 >> 7u8)).to_u64()]
+        output[di + 5u64] = BUILTIN_SYMS[sym_base + ((b3 >> 2u8) & 31u8).to_u64()]
+        output[di + 6u64] = BUILTIN_SYMS[sym_base + (((b3 & 3u8) << 3u8) | (b4 >> 5u8)).to_u64()]
+        output[di + 7u64] = BUILTIN_SYMS[sym_base + (b4 & 31u8).to_u64()]
+        g += 1u64
+    }
+
+    if rest > 0u64 {
+        let si: u64 = groups * 5u64
+        let di: u64 = groups * 8u64
+        let b0: u8 = input[si]
+        let b1: u8 = if rest >= 2u64 { input[si + 1u64] } else { 0u8 }
+        let b2: u8 = if rest >= 3u64 { input[si + 2u64] } else { 0u8 }
+        let b3: u8 = if rest == 4u64 { input[si + 3u64] } else { 0u8 }
+        output[di] = BUILTIN_SYMS[sym_base + (b0 >> 3u8).to_u64()]
+        output[di + 1u64] = BUILTIN_SYMS[sym_base + (((b0 & 7u8) << 2u8) | (b1 >> 6u8)).to_u64()]
+        if rest >= 2u64 {
+            output[di + 2u64] = BUILTIN_SYMS[sym_base + ((b1 >> 1u8) & 31u8).to_u64()]
+            output[di + 3u64] = BUILTIN_SYMS[sym_base + (((b1 & 1u8) << 4u8) | (b2 >> 4u8)).to_u64()]
+        }
+        if rest >= 3u64 {
+            output[di + 4u64] = BUILTIN_SYMS[sym_base + (((b2 & 15u8) << 1u8) | (b3 >> 7u8)).to_u64()]
+        }
+        if rest == 4u64 {
+            output[di + 5u64] = BUILTIN_SYMS[sym_base + ((b3 >> 2u8) & 31u8).to_u64()]
+            output[di + 6u64] = BUILTIN_SYMS[sym_base + ((b3 & 3u8) << 3u8).to_u64()]
+        }
+        if pad_byte < 128u8 {
+            let chars: u64 = (rest * 8u64 + 4u64) / 5u64
+            let p: u64 = chars
+            while p < 8u64 {
+                output[di + p] = pad_byte
+                p += 1u64
+            }
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dec_b32_block32(
+    v: simd<u8, 32>,
+    dec_mode: u8,
+    c32: simd<u8, 32>,
+    neg_cx: simd<u8, 32>,
+    lim_x: simd<u8, 32>,
+    neg_cy: simd<u8, 32>,
+    lim_y: simd<u8, 32>,
+    off_y: simd<u8, 32>,
+    m03e0: simd<u16, 16>,
+    m0ffc: simd<u32, 8>,
+    pack_hi: simd<u8, 32>,
+    pack_lo: simd<u8, 32>,
+) -> (simd<u8, 32>, simd<u8, 32>) {
+    let x: simd<u8, 32> = if dec_mode == B32_DEC_STD_NOCASE { (v | c32) + neg_cx } else { v + neg_cx }
+    let y: simd<u8, 32> = if dec_mode == B32_DEC_HEX_NOCASE { (v | c32) + neg_cy } else { v + neg_cy }
+    let err: simd<u8, 32> = std.simd.u8x32.min(std.simd.u8x32.sat_sub(x, lim_x), std.simd.u8x32.sat_sub(y, lim_y))
+    let w: simd<u16, 16> = u8x32_to_u16x16(std.simd.u8x32.min(x, std.simd.u8x32.sat_add(y, off_y)))
+    let d: simd<u32, 8> = u16x16_to_u32x8(((w << std.simd.u16x16.splat(5u16)) & m03e0) | (w >> std.simd.u16x16.splat(8u16)))
+    let q: simd<u32, 8> = ((d << std.simd.u32x8.splat(10u32)) & m0ffc) | (d >> std.simd.u32x8.splat(16u32))
+    let out: simd<u8, 32> = std.simd.u8x32.swizzle(u32x8_to_u8x32(q << std.simd.u32x8.splat(4u32)), pack_hi)
+        | std.simd.u8x32.swizzle(u32x8_to_u8x32(q), pack_lo)
+    (out, err)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dec_b32_block16(v: simd<u8, 16>, dec_mode: u8) -> (simd<u8, 16>, simd<u8, 16>) {
+    let is_std: bool = dec_mode == B32_DEC_STD || dec_mode == B32_DEC_STD_NOCASE
+    let c32: simd<u8, 16> = std.simd.u8x16.splat(32u8)
+    let x: simd<u8, 16> = if dec_mode == B32_DEC_STD_NOCASE {
+        (v | c32) + std.simd.u8x16.splat(159u8)
+    } else if dec_mode == B32_DEC_STD {
+        v + std.simd.u8x16.splat(191u8)
+    } else {
+        v + std.simd.u8x16.splat(208u8)
+    }
+    let y: simd<u8, 16> = if dec_mode == B32_DEC_HEX_NOCASE {
+        (v | c32) + std.simd.u8x16.splat(159u8)
+    } else if dec_mode == B32_DEC_HEX {
+        v + std.simd.u8x16.splat(191u8)
+    } else {
+        v + std.simd.u8x16.splat(206u8)
+    }
+    let err: simd<u8, 16> = std.simd.u8x16.min(
+        std.simd.u8x16.sat_sub(x, std.simd.u8x16.splat(if is_std { 25u8 } else { 9u8 })),
+        std.simd.u8x16.sat_sub(y, std.simd.u8x16.splat(if is_std { 5u8 } else { 21u8 })),
+    )
+    let w: simd<u32, 4> = u8x16_to_u32x4(
+        std.simd.u8x16.min(x, std.simd.u8x16.sat_add(y, std.simd.u8x16.splat(if is_std { 26u8 } else { 10u8 }))),
+    )
+    let p: simd<u32, 4> = ((w << std.simd.u32x4.splat(5u32)) & std.simd.u32x4.splat(0x03e0_03e0u32))
+        | ((w >> std.simd.u32x4.splat(8u32)) & std.simd.u32x4.splat(0x001f_001fu32))
+    let q: simd<u32, 4> = ((p << std.simd.u32x4.splat(10u32)) & std.simd.u32x4.splat(0x000f_fc00u32))
+        | (p >> std.simd.u32x4.splat(16u32))
+    let out: simd<u8, 16> = std.simd.u8x16.swizzle(u32x4_to_u8x16(q << std.simd.u32x4.splat(4u32)), std.simd.u8x16.from_array(B32_DEC_PACK_HI16))
+        | std.simd.u8x16.swizzle(u32x4_to_u8x16(q), std.simd.u8x16.from_array(B32_DEC_PACK_LO16))
+    (out, err)
+}
+
+@overflow(wrap)
+priv fn dec_b32_bulk(input: [u8], groups: u64, mut output: [u8], dec_mode: u8) -> u64 {
+    let q: u64 = 0u64
+    let is_std: bool = dec_mode == B32_DEC_STD || dec_mode == B32_DEC_STD_NOCASE
+    if groups >= 4u64 {
+        let c32: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+        let neg_cx: simd<u8, 32> = std.simd.u8x32.splat(
+            if dec_mode == B32_DEC_STD_NOCASE { 159u8 } else if dec_mode == B32_DEC_STD { 191u8 } else { 208u8 },
+        )
+        let lim_x: simd<u8, 32> = std.simd.u8x32.splat(if is_std { 25u8 } else { 9u8 })
+        let neg_cy: simd<u8, 32> = std.simd.u8x32.splat(
+            if dec_mode == B32_DEC_HEX_NOCASE { 159u8 } else if dec_mode == B32_DEC_HEX { 191u8 } else { 206u8 },
+        )
+        let lim_y: simd<u8, 32> = std.simd.u8x32.splat(if is_std { 5u8 } else { 21u8 })
+        let off_y: simd<u8, 32> = std.simd.u8x32.splat(if is_std { 26u8 } else { 10u8 })
+        let zero: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+        let m03e0: simd<u16, 16> = std.simd.u16x16.splat(0x03e0u16)
+        let m0ffc: simd<u32, 8> = std.simd.u32x8.splat(0x000f_fc00u32)
+        let pack_hi: simd<u8, 32> = std.simd.u8x32.from_array(B32_DEC_PACK_HI32)
+        let pack_lo: simd<u8, 32> = std.simd.u8x32.from_array(B32_DEC_PACK_LO32)
+
+        while q + 512u64 <= groups {
+            let si0: u64 = q * 8u64
+            let di0: u64 = q * 5u64
+            if si0 <= input.len() && input.len() - si0 >= 4096u64 && di0 <= output.len() && output.len() - di0 >= 2560u64 {
+                for c0: u64 in 0u64..64u64 {
+                    let bi: u64 = si0 + c0 * 64u64
+                    let (o0, e0) = dec_b32_block32(
+                        std.simd.u8x32.load(input, bi),
+                        dec_mode, c32, neg_cx, lim_x, neg_cy, lim_y, off_y, m03e0, m0ffc, pack_hi, pack_lo,
+                    )
+                    let (o1, e1) = dec_b32_block32(
+                        std.simd.u8x32.load(input, bi + 32u64),
+                        dec_mode, c32, neg_cx, lim_x, neg_cy, lim_y, off_y, m03e0, m0ffc, pack_hi, pack_lo,
+                    )
+                    if ((e0 | e1) != zero).bitmask() != 0u32 {
+                        return q + c0 * 8u64
+                    }
+                    let di: u64 = di0 + c0 * 40u64
+                    let (lo0, hi0) = u8x32_split(o0)
+                    std.simd.u8x16.store(lo0, mut output, di)
+                    std.simd.u8x16.store(hi0, mut output, di + 10u64)
+                    let (lo1, hi1) = u8x32_split(o1)
+                    std.simd.u8x16.store(lo1, mut output, di + 20u64)
+                    store_lo10(hi1, mut output, di + 30u64)
+                }
+                q += 512u64
+            } else {
+                break
+            }
+        }
+        while q + 32u64 <= groups {
+            let si0: u64 = q * 8u64
+            let di0: u64 = q * 5u64
+            if si0 <= input.len() && input.len() - si0 >= 256u64 && di0 <= output.len() && output.len() - di0 >= 160u64 {
+                for c0: u64 in 0u64..8u64 {
+                    let (o0, e0) = dec_b32_block32(
+                        std.simd.u8x32.load(input, si0 + c0 * 32u64),
+                        dec_mode, c32, neg_cx, lim_x, neg_cy, lim_y, off_y, m03e0, m0ffc, pack_hi, pack_lo,
+                    )
+                    if (e0 != zero).bitmask() != 0u32 {
+                        return q + c0 * 4u64
+                    }
+                    let (lo0, hi0) = u8x32_split(o0)
+                    let di: u64 = di0 + c0 * 20u64
+                    std.simd.u8x16.store(lo0, mut output, di)
+                    store_lo10(hi0, mut output, di + 10u64)
+                }
+                q += 32u64
+            } else {
+                break
+            }
+        }
+        while q + 4u64 <= groups {
+            let si0: u64 = q * 8u64
+            let di0: u64 = q * 5u64
+            if si0 <= input.len() && input.len() - si0 >= 32u64 && di0 <= output.len() && output.len() - di0 >= 20u64 {
+                let (o0, e0) = dec_b32_block32(
+                    std.simd.u8x32.load(input, si0),
+                    dec_mode, c32, neg_cx, lim_x, neg_cy, lim_y, off_y, m03e0, m0ffc, pack_hi, pack_lo,
+                )
+                if (e0 != zero).bitmask() != 0u32 {
+                    return q
+                }
+                let (lo0, hi0) = u8x32_split(o0)
+                std.simd.u8x16.store(lo0, mut output, di0)
+                store_lo10(hi0, mut output, di0 + 10u64)
+                q += 4u64
+            } else {
+                break
+            }
+        }
+    }
+    if q + 2u64 <= groups {
+        let zero16: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+        while q + 2u64 <= groups {
+            let si0: u64 = q * 8u64
+            let di0: u64 = q * 5u64
+            if si0 <= input.len() && input.len() - si0 >= 16u64 && di0 <= output.len() && output.len() - di0 >= 10u64 {
+                let (o0, e0) = dec_b32_block16(std.simd.u8x16.load(input, si0), dec_mode)
+                if (e0 != zero16).bitmask() != 0u32 {
+                    return q
+                }
+                store_lo10(o0, mut output, di0)
+                q += 2u64
+            } else {
+                break
+            }
+        }
+    }
+    q
+}
+
+/// Scalar 8B->5B Base32 MSB tail decoder with exact `DecodePartial` & trailing-bit check.
+@overflow(wrap)
+priv fn dec_b32_msb_scalar_tail(
+    input: [u8],
+    mut output: [u8],
+    from_group: u64,
+    groups: u64,
+    val_off: u64,
+    ctb: bool,
+) -> u64 fails { DecodePartial } {
+    let g: u64 = from_group
+    while g < groups {
+        let si: u64 = g * 8u64
+        let di: u64 = g * 5u64
+        let v0: u8 = BUILTIN_VALS[val_off + input[si].to_u64()]
+        let v1: u8 = BUILTIN_VALS[val_off + input[si + 1u64].to_u64()]
+        let v2: u8 = BUILTIN_VALS[val_off + input[si + 2u64].to_u64()]
+        let v3: u8 = BUILTIN_VALS[val_off + input[si + 3u64].to_u64()]
+        let v4: u8 = BUILTIN_VALS[val_off + input[si + 4u64].to_u64()]
+        let v5: u8 = BUILTIN_VALS[val_off + input[si + 5u64].to_u64()]
+        let v6: u8 = BUILTIN_VALS[val_off + input[si + 6u64].to_u64()]
+        let v7: u8 = BUILTIN_VALS[val_off + input[si + 7u64].to_u64()]
+        if (v0 | v1 | v2 | v3 | v4 | v5 | v6 | v7) >= 32u8 {
+            let bad: u64 = if v0 >= 32u8 { 0u64 }
+                else if v1 >= 32u8 { 1u64 }
+                else if v2 >= 32u8 { 2u64 }
+                else if v3 >= 32u8 { 3u64 }
+                else if v4 >= 32u8 { 4u64 }
+                else if v5 >= 32u8 { 5u64 }
+                else if v6 >= 32u8 { 6u64 }
+                else { 7u64 }
+            fail DecodePartial {
+                read: si,
+                written: di,
+                error: DecodeError { position: si + bad, kind: .Symbol },
+            }
+        }
+        output[di] = (v0 << 3u8) | (v1 >> 2u8)
+        output[di + 1u64] = (v1 << 6u8) | (v2 << 1u8) | (v3 >> 4u8)
+        output[di + 2u64] = (v3 << 4u8) | (v4 >> 1u8)
+        output[di + 3u64] = (v4 << 7u8) | (v5 << 2u8) | (v6 >> 3u8)
+        output[di + 4u64] = (v6 << 5u8) | v7
+        g += 1u64
+    }
+
+    let si: u64 = groups * 8u64
+    let di: u64 = groups * 5u64
+    let rem: u64 = input.len() - si
+    if rem == 0u64 {
+        return output.len()
+    }
+    let out_rem: u64 = output.len() - di
+    let x: u64 = 0u64
+    let j: u64 = 0u64
+    let last_v: u8 = 0u8
+    while j < rem {
+        let y: u8 = BUILTIN_VALS[val_off + input[si + j].to_u64()]
+        if y >= 32u8 {
+            fail DecodePartial {
+                read: si,
+                written: di,
+                error: DecodeError { position: si + j, kind: .Symbol },
+            }
+        }
+        last_v = y
+        x = x | (y.to_u64() << (5u64 * (7u64 - j)))
+        j += 1u64
+    }
+    let k: u64 = 0u64
+    while k < out_rem {
+        output[di + k] = ((x >> (8u64 * (4u64 - k))) & 0xFFu64).to_u8()
+        k += 1u64
+    }
+    if ctb {
+        let trail: u64 = (5u64 * rem) % 8u64
+        if trail != 0u64 {
+            let mask: u8 = ((1u64 << trail) - 1u64).to_u8()
+            if (last_v & mask) != 0u8 {
+                fail DecodePartial {
+                    read: si,
+                    written: di,
+                    error: DecodeError { position: input.len() - 1u64, kind: .Trailing },
+                }
+            }
+        }
+    }
+    output.len()
+}
+
+priv fn dec_b32_base_simd(
+    input: [u8],
+    mut output: [u8],
+    dec_mode: u8,
+    val_off: u64,
+    ctb: bool,
+) -> u64 fails { DecodePartial } {
+    let groups: u64 = input.len() / 8u64
+    let done: u64 = if groups >= 2u64 { dec_b32_bulk(input, groups, mut output, dec_mode) } else { 0u64 }
+    dec_b32_msb_scalar_tail(input, mut output, done, groups, val_off, ctb)?
+}
+
+/// Padded Base32 SIMD decoder (supports concatenated padded streams & exact error precedence).
+@overflow(wrap)
+priv fn dec_b32_pad_simd(
+    input: [u8],
+    mut output: [u8],
+    dec_mode: u8,
+    val_off: u64,
+    ctb: bool,
+) -> u64 fails { DecodePartial } {
+    let inpos: u64 = 0u64
+    let outpos: u64 = 0u64
+    let outend: u64 = output.len()
+    let n: u64 = input.len()
+    while inpos < n {
+        let res: Result<u64, DecodePartial> = try dec_b32_base_simd(
+            input[inpos..n],
+            mut output[outpos..outend],
+            dec_mode,
+            val_off,
+            ctb,
+        )
+        match res {
+            .Ok(w) => {
+                outpos += w
+                break
+            },
+            .Err(partial) => {
+                inpos += partial.read
+                outpos += partial.written
+            },
+        }
+        // Check padding on the 8-byte block `input[inpos..inpos + 8]`
+        let count: u64 = 0u64
+        while count < 8u64 && BUILTIN_VALS[val_off + input[inpos + 7u64 - count].to_u64()] == VAL_PADDING {
+            count += 1u64
+        }
+        let inlen: u64 = 8u64 - count
+        if inlen == 0u64 || ((5u64 * inlen) % 8u64) >= 5u64 {
+            fail DecodePartial {
+                read: inpos,
+                written: outpos,
+                error: DecodeError { position: inpos + inlen, kind: .Padding },
+            }
+        }
+        let outlen: u64 = (5u64 * inlen) / 8u64
+        let blk_res: Result<u64, DecodePartial> = try dec_b32_msb_scalar_tail(
+            input[inpos..inpos + inlen],
+            mut output[outpos..outpos + outlen],
+            0u64,
+            inlen / 8u64,
+            val_off,
+            ctb,
+        )
+        match blk_res {
+            .Ok(_) => {
+                inpos += 8u64
+                outpos += outlen
+                outend -= 5u64 - outlen
+            },
+            .Err(partial) => {
+                fail DecodePartial {
+                    read: inpos,
+                    written: outpos,
+                    error: DecodeError { position: inpos + partial.error.position, kind: partial.error.kind },
+                }
+            },
+        }
+    }
+    outend
+}
+
+/// Fast unrolled 5B->8B LSB-first Base32 encoder for `BASE32_DNSCURVE`.
+@overflow(wrap)
+priv fn enc_b32_dnscurve(input: [u8], mut output: [u8]) {
+    let len: u64 = input.len()
+    let groups: u64 = len / 5u64
+    let rest: u64 = len - groups * 5u64
+    let sym_base: u64 = 128u64
+    let g: u64 = 0u64
+    while g < groups {
+        let si: u64 = g * 5u64
+        let di: u64 = g * 8u64
+        let x: u64 = input[si].to_u64()
+            | (input[si + 1u64].to_u64() << 8u64)
+            | (input[si + 2u64].to_u64() << 16u64)
+            | (input[si + 3u64].to_u64() << 24u64)
+            | (input[si + 4u64].to_u64() << 32u64)
+        output[di] = BUILTIN_SYMS[sym_base + (x & 31u64)]
+        output[di + 1u64] = BUILTIN_SYMS[sym_base + ((x >> 5u64) & 31u64)]
+        output[di + 2u64] = BUILTIN_SYMS[sym_base + ((x >> 10u64) & 31u64)]
+        output[di + 3u64] = BUILTIN_SYMS[sym_base + ((x >> 15u64) & 31u64)]
+        output[di + 4u64] = BUILTIN_SYMS[sym_base + ((x >> 20u64) & 31u64)]
+        output[di + 5u64] = BUILTIN_SYMS[sym_base + ((x >> 25u64) & 31u64)]
+        output[di + 6u64] = BUILTIN_SYMS[sym_base + ((x >> 30u64) & 31u64)]
+        output[di + 7u64] = BUILTIN_SYMS[sym_base + ((x >> 35u64) & 31u64)]
+        g += 1u64
+    }
+    if rest > 0u64 {
+        let si: u64 = groups * 5u64
+        let di: u64 = groups * 8u64
+        let x: u64 = 0u64
+        let i: u64 = 0u64
+        while i < rest {
+            x = x | (input[si + i].to_u64() << (8u64 * i))
+            i += 1u64
+        }
+        let olen: u64 = (8u64 * rest + 4u64) / 5u64
+        let j: u64 = 0u64
+        while j < olen {
+            output[di + j] = BUILTIN_SYMS[sym_base + ((x >> (5u64 * j)) & 31u64)]
+            j += 1u64
+        }
+    }
+}
+
+/// Fast unrolled 8B->5B LSB-first Base32 decoder for `BASE32_DNSCURVE`.
+@overflow(wrap)
+priv fn dec_b32_dnscurve(input: [u8], mut output: [u8]) -> u64 fails { DecodePartial } {
+    let val_off: u64 = 2560u64
+    let groups: u64 = input.len() / 8u64
+    let g: u64 = 0u64
+    while g < groups {
+        let si: u64 = g * 8u64
+        let di: u64 = g * 5u64
+        let v0: u8 = BUILTIN_VALS[val_off + input[si].to_u64()]
+        let v1: u8 = BUILTIN_VALS[val_off + input[si + 1u64].to_u64()]
+        let v2: u8 = BUILTIN_VALS[val_off + input[si + 2u64].to_u64()]
+        let v3: u8 = BUILTIN_VALS[val_off + input[si + 3u64].to_u64()]
+        let v4: u8 = BUILTIN_VALS[val_off + input[si + 4u64].to_u64()]
+        let v5: u8 = BUILTIN_VALS[val_off + input[si + 5u64].to_u64()]
+        let v6: u8 = BUILTIN_VALS[val_off + input[si + 6u64].to_u64()]
+        let v7: u8 = BUILTIN_VALS[val_off + input[si + 7u64].to_u64()]
+        if (v0 | v1 | v2 | v3 | v4 | v5 | v6 | v7) >= 32u8 {
+            let bad: u64 = if v0 >= 32u8 { 0u64 }
+                else if v1 >= 32u8 { 1u64 }
+                else if v2 >= 32u8 { 2u64 }
+                else if v3 >= 32u8 { 3u64 }
+                else if v4 >= 32u8 { 4u64 }
+                else if v5 >= 32u8 { 5u64 }
+                else if v6 >= 32u8 { 6u64 }
+                else { 7u64 }
+            fail DecodePartial {
+                read: si,
+                written: di,
+                error: DecodeError { position: si + bad, kind: .Symbol },
+            }
+        }
+        let x: u64 = v0.to_u64()
+            | (v1.to_u64() << 5u64)
+            | (v2.to_u64() << 10u64)
+            | (v3.to_u64() << 15u64)
+            | (v4.to_u64() << 20u64)
+            | (v5.to_u64() << 25u64)
+            | (v6.to_u64() << 30u64)
+            | (v7.to_u64() << 35u64)
+        output[di] = (x & 0xFFu64).to_u8()
+        output[di + 1u64] = ((x >> 8u64) & 0xFFu64).to_u8()
+        output[di + 2u64] = ((x >> 16u64) & 0xFFu64).to_u8()
+        output[di + 3u64] = ((x >> 24u64) & 0xFFu64).to_u8()
+        output[di + 4u64] = ((x >> 32u64) & 0xFFu64).to_u8()
+        g += 1u64
+    }
+    let si: u64 = groups * 8u64
+    let di: u64 = groups * 5u64
+    let rem: u64 = input.len() - si
+    if rem == 0u64 {
+        return output.len()
+    }
+    let x: u64 = 0u64
+    let j: u64 = 0u64
+    let last_v: u8 = 0u8
+    while j < rem {
+        let y: u8 = BUILTIN_VALS[val_off + input[si + j].to_u64()]
+        if y >= 32u8 {
+            fail DecodePartial {
+                read: si,
+                written: di,
+                error: DecodeError { position: si + j, kind: .Symbol },
+            }
+        }
+        last_v = y
+        x = x | (y.to_u64() << (5u64 * j))
+        j += 1u64
+    }
+    let out_rem: u64 = output.len() - di
+    let k: u64 = 0u64
+    while k < out_rem {
+        output[di + k] = ((x >> (8u64 * k)) & 0xFFu64).to_u8()
+        k += 1u64
+    }
+    let trail: u64 = (5u64 * rem) % 8u64
+    if trail != 0u64 {
+        let mask: u8 = (((1u64 << trail) - 1u64) << (5u64 - trail)).to_u8()
+        if (last_v & mask) != 0u8 {
+            fail DecodePartial {
+                read: si,
+                written: di,
+                error: DecodeError { position: input.len() - 1u64, kind: .Trailing },
+            }
+        }
+    }
+    output.len()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Base64 & Base64URL Muła-Lemire SIMD (`u8x32` / `u8x16`) + MIME 76-char
+// ---------------------------------------------------------------------------
+
+priv const B64_ENC_LUT_STD16: [u8; 16] = [71u8, 252u8, 252u8, 252u8, 252u8, 252u8, 252u8, 252u8, 252u8, 252u8, 252u8, 237u8, 240u8, 65u8, 0u8, 0u8]
+priv const B64_ENC_LUT_URL16: [u8; 16] = [71u8, 252u8, 252u8, 252u8, 252u8, 252u8, 252u8, 252u8, 252u8, 252u8, 252u8, 239u8, 32u8, 65u8, 0u8, 0u8]
+priv const B64_ENC_LUT_STD32: [u8; 32] = std.bytes.repeat_lut16_to_32(B64_ENC_LUT_STD16)
+priv const B64_ENC_LUT_URL32: [u8; 32] = std.bytes.repeat_lut16_to_32(B64_ENC_LUT_URL16)
+
+priv const B64_ENC_SHUF16: [u8; 16] = [1u8, 0u8, 2u8, 1u8, 4u8, 3u8, 5u8, 4u8, 7u8, 6u8, 8u8, 7u8, 10u8, 9u8, 11u8, 10u8]
+priv const B64_ENC_SHUF32_JOIN: [u8; 32] = std.bytes.repeat_lut16_to_32(B64_ENC_SHUF16)
+priv const B64_ENC_SHUF32_OFF4: [u8; 32] = [
+    5u8, 4u8, 6u8, 5u8, 8u8, 7u8, 9u8, 8u8, 11u8, 10u8, 12u8, 11u8, 14u8, 13u8, 15u8, 14u8,
+    1u8, 0u8, 2u8, 1u8, 4u8, 3u8, 5u8, 4u8, 7u8, 6u8, 8u8, 7u8, 10u8, 9u8, 11u8, 10u8,
+]
+priv const B64_ENC_ODD16: [bool; 16] = [false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true]
+priv const B64_ENC_MASK1: [u16; 16] = [0xfc00u16, 0x0fc0u16, 0xfc00u16, 0x0fc0u16, 0xfc00u16, 0x0fc0u16, 0xfc00u16, 0x0fc0u16, 0xfc00u16, 0x0fc0u16, 0xfc00u16, 0x0fc0u16, 0xfc00u16, 0x0fc0u16, 0xfc00u16, 0x0fc0u16]
+priv const B64_ENC_MASK2: [u16; 16] = [0x03f0u16, 0x003fu16, 0x03f0u16, 0x003fu16, 0x03f0u16, 0x003fu16, 0x03f0u16, 0x003fu16, 0x03f0u16, 0x003fu16, 0x03f0u16, 0x003fu16, 0x03f0u16, 0x003fu16, 0x03f0u16, 0x003fu16]
+priv const B64_ENC_MULLO: [u16; 16] = [0x0010u16, 0x0100u16, 0x0010u16, 0x0100u16, 0x0010u16, 0x0100u16, 0x0010u16, 0x0100u16, 0x0010u16, 0x0100u16, 0x0010u16, 0x0100u16, 0x0010u16, 0x0100u16, 0x0010u16, 0x0100u16]
+
+priv const B64_DEC_HI_STD16: [u8; 16] = [1u8, 1u8, 2u8, 4u8, 8u8, 16u8, 8u8, 16u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8]
+priv const B64_DEC_LO_STD16: [u8; 16] = [11u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 7u8, 21u8, 23u8, 23u8, 23u8, 21u8]
+priv const B64_DEC_HI_URL16: [u8; 16] = [1u8, 1u8, 2u8, 4u8, 8u8, 32u8, 8u8, 16u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8]
+priv const B64_DEC_LO_URL16: [u8; 16] = [11u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 7u8, 55u8, 55u8, 53u8, 55u8, 23u8]
+priv const B64_DEC_OFF_STD16: [u8; 16] = [0u8, 16u8, 19u8, 4u8, 191u8, 191u8, 185u8, 185u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+priv const B64_DEC_OFF_URL16: [u8; 16] = [0u8, 224u8, 17u8, 4u8, 191u8, 191u8, 185u8, 185u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+priv const B64_DEC_PACK16: [u8; 16] = [2u8, 1u8, 0u8, 6u8, 5u8, 4u8, 10u8, 9u8, 8u8, 14u8, 13u8, 12u8, 128u8, 128u8, 128u8, 128u8]
+priv const B64_DEC_HI_STD32: [u8; 32] = std.bytes.repeat_lut16_to_32(B64_DEC_HI_STD16)
+priv const B64_DEC_LO_STD32: [u8; 32] = std.bytes.repeat_lut16_to_32(B64_DEC_LO_STD16)
+priv const B64_DEC_HI_URL32: [u8; 32] = std.bytes.repeat_lut16_to_32(B64_DEC_HI_URL16)
+priv const B64_DEC_LO_URL32: [u8; 32] = std.bytes.repeat_lut16_to_32(B64_DEC_LO_URL16)
+priv const B64_DEC_OFF_STD32: [u8; 32] = std.bytes.repeat_lut16_to_32(B64_DEC_OFF_STD16)
+priv const B64_DEC_OFF_URL32: [u8; 32] = std.bytes.repeat_lut16_to_32(B64_DEC_OFF_URL16)
+priv const B64_DEC_PACK32: [u8; 32] = std.bytes.repeat_lut16_to_32(B64_DEC_PACK16)
+
+@inline(always)
+@overflow(wrap)
+priv fn enc_b64_block24(
+    v: simd<u8, 32>,
+    shuf: simd<u8, 32>,
+    odd: simd<bool, 16>,
+    mask2: simd<u16, 16>,
+    mullo: simd<u16, 16>,
+    mask1: simd<u16, 16>,
+    c51: simd<u8, 32>,
+    c26: simd<u8, 32>,
+    c13: simd<u8, 32>,
+    lut: simd<u8, 32>,
+) -> simd<u8, 32> {
+    let g: simd<u16, 16> = u8x32_to_u16x16(std.simd.u8x32.swizzle(v, shuf))
+    let s6: simd<u16, 16> = (g & mask1) >> std.simd.u16x16.splat(6u16)
+    let t1: simd<u16, 16> = std.simd.u16x16.select(odd, s6, s6 >> std.simd.u16x16.splat(4u16))
+    let t3: simd<u16, 16> = (g & mask2) * mullo
+    let idx: simd<u8, 32> = u16x16_to_u8x32((t1 | t3) & std.simd.u16x16.splat(0x3f3fu16))
+    let key: simd<u8, 32> = std.simd.u8x32.select(idx < c26, c13, std.simd.u8x32.sat_sub(idx, c51))
+    idx + std.simd.u8x32.swizzle(lut, key)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn enc_b64_block12(v: simd<u8, 16>, lut: simd<u8, 16>) -> simd<u8, 16> {
+    let d: simd<u32, 4> = u8x16_to_u32x4(std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array(B64_ENC_SHUF16)))
+    let t0: simd<u32, 4> = ((d & std.simd.u32x4.splat(0x0fc0_0000u32)) >> std.simd.u32x4.splat(6u32))
+        | ((d & std.simd.u32x4.splat(0x0000_fc00u32)) >> std.simd.u32x4.splat(10u32))
+    let t1: simd<u32, 4> = ((d & std.simd.u32x4.splat(0x003f_0000u32)) << std.simd.u32x4.splat(8u32))
+        | ((d & std.simd.u32x4.splat(0x0000_03f0u32)) << std.simd.u32x4.splat(4u32))
+    let idx: simd<u8, 16> = u32x4_to_u8x16(t0 | t1)
+    let key: simd<u8, 16> = std.simd.u8x16.select(
+        idx < std.simd.u8x16.splat(26u8),
+        std.simd.u8x16.splat(13u8),
+        std.simd.u8x16.sat_sub(idx, std.simd.u8x16.splat(51u8)),
+    )
+    idx + std.simd.u8x16.swizzle(lut, key)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dec_b64_block32(
+    v: simd<u8, 32>,
+    hi_lut: simd<u8, 32>,
+    lo_lut: simd<u8, 32>,
+    off_lut: simd<u8, 32>,
+    spec_ch: simd<u8, 32>,
+    one: simd<u8, 32>,
+    m15: simd<u8, 32>,
+    sh4: simd<u8, 32>,
+    m0fc0: simd<u16, 16>,
+    pack: simd<u8, 32>,
+) -> (simd<u8, 32>, simd<u8, 32>) {
+    let hi: simd<u8, 32> = v >> sh4
+    let lo: simd<u8, 32> = v & m15
+    let err: simd<u8, 32> = std.simd.u8x32.swizzle(hi_lut, hi) & std.simd.u8x32.swizzle(lo_lut, lo)
+    let oi: simd<u8, 32> = std.simd.u8x32.select(v == spec_ch, one, hi)
+    let w: simd<u16, 16> = u8x32_to_u16x16(v + std.simd.u8x32.swizzle(off_lut, oi))
+    let d: simd<u32, 8> = u16x16_to_u32x8(((w << std.simd.u16x16.splat(6u16)) & m0fc0) | (w >> std.simd.u16x16.splat(8u16)))
+    let merged: simd<u8, 32> = u32x8_to_u8x32((d << std.simd.u32x8.splat(12u32)) | (d >> std.simd.u32x8.splat(16u32)))
+    (std.simd.u8x32.swizzle(merged, pack), err)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dec_b64_block16(v: simd<u8, 16>, is_url: bool) -> (simd<u8, 16>, simd<u8, 16>) {
+    let hi_lut: simd<u8, 16> = std.simd.u8x16.from_array(if is_url { B64_DEC_HI_URL16 } else { B64_DEC_HI_STD16 })
+    let lo_lut: simd<u8, 16> = std.simd.u8x16.from_array(if is_url { B64_DEC_LO_URL16 } else { B64_DEC_LO_STD16 })
+    let off_lut: simd<u8, 16> = std.simd.u8x16.from_array(if is_url { B64_DEC_OFF_URL16 } else { B64_DEC_OFF_STD16 })
+    let hi: simd<u8, 16> = v >> std.simd.u8x16.splat(4u8)
+    let lo: simd<u8, 16> = v & std.simd.u8x16.splat(15u8)
+    let err: simd<u8, 16> = std.simd.u8x16.swizzle(hi_lut, hi) & std.simd.u8x16.swizzle(lo_lut, lo)
+    let oi: simd<u8, 16> = std.simd.u8x16.select(
+        v == std.simd.u8x16.splat(if is_url { 95u8 } else { 47u8 }),
+        std.simd.u8x16.splat(1u8),
+        hi,
+    )
+    let d: simd<u32, 4> = u8x16_to_u32x4(v + std.simd.u8x16.swizzle(off_lut, oi))
+    let p: simd<u32, 4> = ((d << std.simd.u32x4.splat(6u32)) & std.simd.u32x4.splat(0x0fc0_0fc0u32))
+        | ((d >> std.simd.u32x4.splat(8u32)) & std.simd.u32x4.splat(0x003f_003fu32))
+    let merged: simd<u8, 16> = u32x4_to_u8x16((p << std.simd.u32x4.splat(12u32)) | (p >> std.simd.u32x4.splat(16u32)))
+    (std.simd.u8x16.swizzle(merged, std.simd.u8x16.from_array(B64_DEC_PACK16)), err)
+}
+
+@overflow(wrap)
+priv fn enc_b64_bulk(bytes: [u8], groups: u64, mut dst: [u8], is_url: bool) -> u64 {
+    let g: u64 = 0u64
+    if groups >= 8u64 && bytes.len() >= 28u64 && dst.len() >= 32u64 {
+        let lut: simd<u8, 32> = std.simd.u8x32.from_array(if is_url { B64_ENC_LUT_URL32 } else { B64_ENC_LUT_STD32 })
+        let shuf0: simd<u8, 32> = std.simd.u8x32.from_array(B64_ENC_SHUF32_JOIN)
+        let shuf4: simd<u8, 32> = std.simd.u8x32.from_array(B64_ENC_SHUF32_OFF4)
+        let odd: simd<bool, 16> = std.simd.boolx16.from_array(B64_ENC_ODD16)
+        let mask2: simd<u16, 16> = std.simd.u16x16.from_array(B64_ENC_MASK2)
+        let mullo: simd<u16, 16> = std.simd.u16x16.from_array(B64_ENC_MULLO)
+            + std.simd.u16x16.splat((groups >> 63u64).to_u16())
+        let mask1: simd<u16, 16> = std.simd.u16x16.from_array(B64_ENC_MASK1)
+        let c51: simd<u8, 32> = std.simd.u8x32.splat(51u8)
+        let c26: simd<u8, 32> = std.simd.u8x32.splat(26u8)
+        let c13: simd<u8, 32> = std.simd.u8x32.splat(13u8)
+        let first: simd<u8, 32> = u8x16_join(std.simd.u8x16.load(bytes, 0u64), std.simd.u8x16.load(bytes, 12u64))
+        std.simd.u8x32.store(enc_b64_block24(first, shuf0, odd, mask2, mullo, mask1, c51, c26, c13, lut), mut dst, 0u64)
+        g = 8u64
+        while g + 1024u64 <= groups {
+            let bs0: u64 = g * 3u64 - 4u64
+            let di0: u64 = g * 4u64
+            if bs0 <= bytes.len() && bytes.len() - bs0 >= 3080u64 && di0 <= dst.len() && dst.len() - di0 >= 4096u64 {
+                for c0: u64 in 0u64..64u64 {
+                    let bi: u64 = bs0 + c0 * 48u64
+                    let di: u64 = di0 + c0 * 64u64
+                    let v0: simd<u8, 32> = std.simd.u8x32.load(bytes, bi)
+                    let v1: simd<u8, 32> = std.simd.u8x32.load(bytes, bi + 24u64)
+                    std.simd.u8x32.store(enc_b64_block24(v0, shuf4, odd, mask2, mullo, mask1, c51, c26, c13, lut), mut dst, di)
+                    std.simd.u8x32.store(enc_b64_block24(v1, shuf4, odd, mask2, mullo, mask1, c51, c26, c13, lut), mut dst, di + 32u64)
+                }
+                g += 1024u64
+            } else {
+                break
+            }
+        }
+        while g + 64u64 <= groups {
+            let bs0: u64 = g * 3u64 - 4u64
+            let di0: u64 = g * 4u64
+            if bs0 <= bytes.len() && bytes.len() - bs0 >= 200u64 && di0 <= dst.len() && dst.len() - di0 >= 256u64 {
+                for c0: u64 in 0u64..4u64 {
+                    let bi: u64 = bs0 + c0 * 48u64
+                    let di: u64 = di0 + c0 * 64u64
+                    let v0: simd<u8, 32> = std.simd.u8x32.load(bytes, bi)
+                    let v1: simd<u8, 32> = std.simd.u8x32.load(bytes, bi + 24u64)
+                    std.simd.u8x32.store(enc_b64_block24(v0, shuf4, odd, mask2, mullo, mask1, c51, c26, c13, lut), mut dst, di)
+                    std.simd.u8x32.store(enc_b64_block24(v1, shuf4, odd, mask2, mullo, mask1, c51, c26, c13, lut), mut dst, di + 32u64)
+                }
+                g += 64u64
+            } else {
+                break
+            }
+        }
+        while g + 8u64 <= groups {
+            let bs0: u64 = g * 3u64 - 4u64
+            let di0: u64 = g * 4u64
+            if bs0 <= bytes.len() && bytes.len() - bs0 >= 32u64 && di0 <= dst.len() && dst.len() - di0 >= 32u64 {
+                std.simd.u8x32.store(enc_b64_block24(std.simd.u8x32.load(bytes, bs0), shuf4, odd, mask2, mullo, mask1, c51, c26, c13, lut), mut dst, di0)
+                g += 8u64
+            } else {
+                break
+            }
+        }
+    }
+    if g + 4u64 <= groups {
+        let lut16: simd<u8, 16> = std.simd.u8x16.from_array(if is_url { B64_ENC_LUT_URL16 } else { B64_ENC_LUT_STD16 })
+        while g + 4u64 <= groups {
+            let si: u64 = g * 3u64
+            let di: u64 = g * 4u64
+            if si <= bytes.len() && bytes.len() - si >= 16u64 && di <= dst.len() && dst.len() - di >= 16u64 {
+                std.simd.u8x16.store(enc_b64_block12(std.simd.u8x16.load(bytes, si), lut16), mut dst, di)
+                g += 4u64
+            } else {
+                break
+            }
+        }
+    }
+    g
+}
+
+@overflow(wrap)
+priv fn enc_b64_simd(input: [u8], mut output: [u8], is_url: bool, pad_byte: u8) {
+    let len: u64 = input.len()
+    let groups: u64 = len / 3u64
+    let rest: u64 = len - groups * 3u64
+    let sym_base: u64 = if is_url { 224u64 } else { 160u64 }
+
+    let done: u64 = if groups >= 4u64 && len >= 16u64 {
+        enc_b64_bulk(input, groups, mut output, is_url)
+    } else {
+        0u64
+    }
+
+    let g: u64 = done
+    while g < groups {
+        let si: u64 = g * 3u64
+        let di: u64 = g * 4u64
+        let n: u32 = (input[si].to_u32() << 16u32)
+            | (input[si + 1u64].to_u32() << 8u32)
+            | input[si + 2u64].to_u32()
+        output[di] = BUILTIN_SYMS[sym_base + (n >> 18u32).to_u64()]
+        output[di + 1u64] = BUILTIN_SYMS[sym_base + ((n >> 12u32) & 63u32).to_u64()]
+        output[di + 2u64] = BUILTIN_SYMS[sym_base + ((n >> 6u32) & 63u32).to_u64()]
+        output[di + 3u64] = BUILTIN_SYMS[sym_base + (n & 63u32).to_u64()]
+        g += 1u64
+    }
+
+    if rest > 0u64 {
+        let si: u64 = groups * 3u64
+        let di: u64 = groups * 4u64
+        let n: u32 = (input[si].to_u32() << 16u32)
+            | (if rest == 2u64 { input[si + 1u64].to_u32() << 8u32 } else { 0u32 })
+        output[di] = BUILTIN_SYMS[sym_base + (n >> 18u32).to_u64()]
+        output[di + 1u64] = BUILTIN_SYMS[sym_base + ((n >> 12u32) & 63u32).to_u64()]
+        if rest == 2u64 {
+            output[di + 2u64] = BUILTIN_SYMS[sym_base + ((n >> 6u32) & 63u32).to_u64()]
+            if pad_byte < 128u8 {
+                output[di + 3u64] = pad_byte
+            }
+        } else if pad_byte < 128u8 {
+            output[di + 2u64] = pad_byte
+            output[di + 3u64] = pad_byte
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn dec_b64_bulk(input: [u8], groups: u64, mut output: [u8], is_url: bool) -> u64 {
+    let q: u64 = 0u64
+    if groups >= 8u64 {
+        let hi_lut: simd<u8, 32> = std.simd.u8x32.from_array(if is_url { B64_DEC_HI_URL32 } else { B64_DEC_HI_STD32 })
+        let lo_lut: simd<u8, 32> = std.simd.u8x32.from_array(if is_url { B64_DEC_LO_URL32 } else { B64_DEC_LO_STD32 })
+        let off_lut: simd<u8, 32> = std.simd.u8x32.from_array(if is_url { B64_DEC_OFF_URL32 } else { B64_DEC_OFF_STD32 })
+        let spec_ch: simd<u8, 32> = std.simd.u8x32.splat(if is_url { 95u8 } else { 47u8 })
+        let one: simd<u8, 32> = std.simd.u8x32.splat(1u8)
+        let zero: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+        let m15: simd<u8, 32> = std.simd.u8x32.splat(15u8)
+        let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8)
+        let m0fc0: simd<u16, 16> = std.simd.u16x16.splat(0x0fc0u16)
+        let pack: simd<u8, 32> = std.simd.u8x32.from_array(B64_DEC_PACK32)
+
+        while q + 1026u64 <= groups {
+            let si0: u64 = q * 4u64
+            let di0: u64 = q * 3u64
+            if si0 <= input.len() && input.len() - si0 >= 4096u64 && di0 <= output.len() && output.len() - di0 >= 3076u64 {
+                let bad: simd<u8, 32> = zero
+                for c0: u64 in 0u64..64u64 {
+                    let bi: u64 = si0 + c0 * 64u64
+                    let di: u64 = di0 + c0 * 48u64
+                    let (o0, e0) = dec_b64_block32(std.simd.u8x32.load(input, bi), hi_lut, lo_lut, off_lut, spec_ch, one, m15, sh4, m0fc0, pack)
+                    let (lo0, hi0) = u8x32_split(o0)
+                    std.simd.u8x16.store(lo0, mut output, di)
+                    std.simd.u8x16.store(hi0, mut output, di + 12u64)
+                    let (o1, e1) = dec_b64_block32(std.simd.u8x32.load(input, bi + 32u64), hi_lut, lo_lut, off_lut, spec_ch, one, m15, sh4, m0fc0, pack)
+                    bad = bad | (e0 | e1)
+                    let (lo1, hi1) = u8x32_split(o1)
+                    std.simd.u8x16.store(lo1, mut output, di + 24u64)
+                    std.simd.u8x16.store(hi1, mut output, di + 36u64)
+                }
+                if (bad != zero).bitmask() != 0u32 {
+                    return q
+                }
+                q += 1024u64
+            } else {
+                break
+            }
+        }
+        while q + 66u64 <= groups {
+            let si0: u64 = q * 4u64
+            let di0: u64 = q * 3u64
+            if si0 <= input.len() && input.len() - si0 >= 256u64 && di0 <= output.len() && output.len() - di0 >= 196u64 {
+                for c0: u64 in 0u64..8u64 {
+                    let (o, e) = dec_b64_block32(
+                        std.simd.u8x32.load(input, si0 + c0 * 32u64),
+                        hi_lut, lo_lut, off_lut, spec_ch, one, m15, sh4, m0fc0, pack,
+                    )
+                    if (e != zero).bitmask() != 0u32 {
+                        return q + c0 * 8u64
+                    }
+                    let (lo, hi) = u8x32_split(o)
+                    let di: u64 = di0 + c0 * 24u64
+                    std.simd.u8x16.store(lo, mut output, di)
+                    std.simd.u8x16.store(hi, mut output, di + 12u64)
+                }
+                q += 64u64
+            } else {
+                break
+            }
+        }
+        while q + 8u64 <= groups {
+            let si0: u64 = q * 4u64
+            let di0: u64 = q * 3u64
+            if si0 <= input.len() && input.len() - si0 >= 32u64 && di0 <= output.len() && output.len() - di0 >= 24u64 {
+                let (o, e) = dec_b64_block32(
+                    std.simd.u8x32.load(input, si0),
+                    hi_lut, lo_lut, off_lut, spec_ch, one, m15, sh4, m0fc0, pack,
+                )
+                if (e != zero).bitmask() != 0u32 {
+                    return q
+                }
+                let (lo, hi) = u8x32_split(o)
+                std.simd.u8x16.store(lo, mut output, di0)
+                if output.len() - di0 >= 28u64 {
+                    std.simd.u8x16.store(hi, mut output, di0 + 12u64)
+                } else {
+                    store_lo12(hi, mut output, di0 + 12u64)
+                }
+                q += 8u64
+            } else {
+                break
+            }
+        }
+    }
+    if q + 4u64 <= groups {
+        let zero16: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+        while q + 4u64 <= groups {
+            let si0: u64 = q * 4u64
+            let di0: u64 = q * 3u64
+            if si0 <= input.len() && input.len() - si0 >= 16u64 && di0 <= output.len() && output.len() - di0 >= 12u64 {
+                let (o0, e0) = dec_b64_block16(std.simd.u8x16.load(input, si0), is_url)
+                if (e0 != zero16).bitmask() != 0u32 {
+                    return q
+                }
+                if output.len() - di0 >= 16u64 {
+                    std.simd.u8x16.store(o0, mut output, di0)
+                } else {
+                    store_lo12(o0, mut output, di0)
+                }
+                q += 4u64
+            } else {
+                break
+            }
+        }
+    }
+    q
+}
+
+@overflow(wrap)
+priv fn dec_b64_scalar_tail(
+    input: [u8],
+    mut output: [u8],
+    from_group: u64,
+    groups: u64,
+    val_off: u64,
+    ctb: bool,
+) -> u64 fails { DecodePartial } {
+    let g: u64 = from_group
+    while g < groups {
+        let si: u64 = g * 4u64
+        let di: u64 = g * 3u64
+        let v0: u8 = BUILTIN_VALS[val_off + input[si].to_u64()]
+        let v1: u8 = BUILTIN_VALS[val_off + input[si + 1u64].to_u64()]
+        let v2: u8 = BUILTIN_VALS[val_off + input[si + 2u64].to_u64()]
+        let v3: u8 = BUILTIN_VALS[val_off + input[si + 3u64].to_u64()]
+        if (v0 | v1 | v2 | v3) >= 64u8 {
+            let bad: u64 = if v0 >= 64u8 { 0u64 } else if v1 >= 64u8 { 1u64 } else if v2 >= 64u8 { 2u64 } else { 3u64 }
+            fail DecodePartial {
+                read: si,
+                written: di,
+                error: DecodeError { position: si + bad, kind: .Symbol },
+            }
+        }
+        output[di] = (v0 << 2u8) | (v1 >> 4u8)
+        output[di + 1u64] = (v1 << 4u8) | (v2 >> 2u8)
+        output[di + 2u64] = (v2 << 6u8) | v3
+        g += 1u64
+    }
+
+    let si: u64 = groups * 4u64
+    let di: u64 = groups * 3u64
+    let rem: u64 = input.len() - si
+    if rem == 0u64 {
+        return output.len()
+    }
+    if rem == 2u64 {
+        let v0: u8 = BUILTIN_VALS[val_off + input[si].to_u64()]
+        if v0 >= 64u8 {
+            fail DecodePartial { read: si, written: di, error: DecodeError { position: si, kind: .Symbol } }
+        }
+        let v1: u8 = BUILTIN_VALS[val_off + input[si + 1u64].to_u64()]
+        if v1 >= 64u8 {
+            fail DecodePartial { read: si, written: di, error: DecodeError { position: si + 1u64, kind: .Symbol } }
+        }
+        output[di] = (v0 << 2u8) | (v1 >> 4u8)
+        if ctb && (v1 & 0x0Fu8) != 0u8 {
+            fail DecodePartial { read: si, written: di, error: DecodeError { position: si + 1u64, kind: .Trailing } }
+        }
+        return output.len()
+    }
+    // rem == 3
+    let v0: u8 = BUILTIN_VALS[val_off + input[si].to_u64()]
+    if v0 >= 64u8 {
+        fail DecodePartial { read: si, written: di, error: DecodeError { position: si, kind: .Symbol } }
+    }
+    let v1: u8 = BUILTIN_VALS[val_off + input[si + 1u64].to_u64()]
+    if v1 >= 64u8 {
+        fail DecodePartial { read: si, written: di, error: DecodeError { position: si + 1u64, kind: .Symbol } }
+    }
+    let v2: u8 = BUILTIN_VALS[val_off + input[si + 2u64].to_u64()]
+    if v2 >= 64u8 {
+        fail DecodePartial { read: si, written: di, error: DecodeError { position: si + 2u64, kind: .Symbol } }
+    }
+    output[di] = (v0 << 2u8) | (v1 >> 4u8)
+    output[di + 1u64] = (v1 << 4u8) | (v2 >> 2u8)
+    if ctb && (v2 & 0x03u8) != 0u8 {
+        fail DecodePartial { read: si, written: di, error: DecodeError { position: si + 2u64, kind: .Trailing } }
+    }
+    output.len()
+}
+
+@overflow(wrap)
+priv fn dec_b64_base_simd(
+    input: [u8],
+    mut output: [u8],
+    is_url: bool,
+    val_off: u64,
+    ctb: bool,
+) -> u64 fails { DecodePartial } {
+    let groups: u64 = input.len() >> 2u64
+    let done: u64 = if groups >= 4u64 { dec_b64_bulk(input, groups, mut output, is_url) } else { 0u64 }
+    dec_b64_scalar_tail(input, mut output, done, groups, val_off, ctb)?
+}
+
+/// Padded Base64 / Base64URL SIMD decoder with exact concatenated-stream & error precedence.
+@overflow(wrap)
+priv fn dec_b64_pad_simd(
+    input: [u8],
+    mut output: [u8],
+    is_url: bool,
+    val_off: u64,
+    ctb: bool,
+) -> u64 fails { DecodePartial } {
+    let inpos: u64 = 0u64
+    let outpos: u64 = 0u64
+    let outend: u64 = output.len()
+    let n: u64 = input.len()
+    while inpos < n {
+        let res: Result<u64, DecodePartial> = try dec_b64_base_simd(
+            input[inpos..n],
+            mut output[outpos..outend],
+            is_url,
+            val_off,
+            ctb,
+        )
+        match res {
+            .Ok(w) => {
+                outpos += w
+                break
+            },
+            .Err(partial) => {
+                inpos += partial.read
+                outpos += partial.written
+            },
+        }
+        // Check padding on the 4-byte block `input[inpos..inpos + 4]`
+        let count: u64 = 0u64
+        while count < 4u64 && BUILTIN_VALS[val_off + input[inpos + 3u64 - count].to_u64()] == VAL_PADDING {
+            count += 1u64
+        }
+        let inlen: u64 = 4u64 - count
+        if inlen == 0u64 || ((6u64 * inlen) % 8u64) >= 6u64 {
+            fail DecodePartial {
+                read: inpos,
+                written: outpos,
+                error: DecodeError { position: inpos + inlen, kind: .Padding },
+            }
+        }
+        let outlen: u64 = (6u64 * inlen) >> 3u64
+        let blk_res: Result<u64, DecodePartial> = try dec_b64_scalar_tail(
+            input[inpos..inpos + inlen],
+            mut output[outpos..outpos + outlen],
+            0u64,
+            inlen >> 2u64,
+            val_off,
+            ctb,
+        )
+        match blk_res {
+            .Ok(_) => {
+                inpos += 4u64
+                outpos += outlen
+                outend -= 3u64 - outlen
+            },
+            .Err(partial) => {
+                fail DecodePartial {
+                    read: inpos,
+                    written: outpos,
+                    error: DecodeError { position: inpos + partial.error.position, kind: partial.error.kind },
+                }
+            },
+        }
+    }
+    outend
+}
+
+/// Direct SIMD 76-char + `\r\n` encoder for `BASE64_MIME` and `BASE64_MIME_PERMISSIVE`.
+/// Encodes every 57-byte input chunk using `2 x enc_b64_block24` (64 chars) + 3 scalar triplets
+/// (12 chars) + `\r\n` directly into `output` with zero intermediate buffer.
+@overflow(wrap)
+priv fn enc_b64_mime_simd(input: [u8], mut output: [u8]) {
+    let len: u64 = input.len()
+    if len == 0u64 {
+        return ()
+    }
+    let si: u64 = 0u64
+    let di: u64 = 0u64
+    let sym_base: u64 = 160u64
+
+    if len >= 57u64 {
+        let lut: simd<u8, 32> = std.simd.u8x32.from_array(B64_ENC_LUT_STD32)
+        let shuf0: simd<u8, 32> = std.simd.u8x32.from_array(B64_ENC_SHUF32_JOIN)
+        let shuf4: simd<u8, 32> = std.simd.u8x32.from_array(B64_ENC_SHUF32_OFF4)
+        let odd: simd<bool, 16> = std.simd.boolx16.from_array(B64_ENC_ODD16)
+        let mask2: simd<u16, 16> = std.simd.u16x16.from_array(B64_ENC_MASK2)
+        let mullo: simd<u16, 16> = std.simd.u16x16.from_array(B64_ENC_MULLO)
+            + std.simd.u16x16.splat((len >> 63u64).to_u16())
+        let mask1: simd<u16, 16> = std.simd.u16x16.from_array(B64_ENC_MASK1)
+        let c51: simd<u8, 32> = std.simd.u8x32.splat(51u8)
+        let c26: simd<u8, 32> = std.simd.u8x32.splat(26u8)
+        let c13: simd<u8, 32> = std.simd.u8x32.splat(13u8)
+
+        // First 57-byte line (cannot read at `si - 4`)
+        let f0: simd<u8, 32> = u8x16_join(std.simd.u8x16.load(input, 0u64), std.simd.u8x16.load(input, 12u64))
+        let f1: simd<u8, 32> = std.simd.u8x32.load(input, 20u64)
+        std.simd.u8x32.store(enc_b64_block24(f0, shuf0, odd, mask2, mullo, mask1, c51, c26, c13, lut), mut output, 0u64)
+        std.simd.u8x32.store(enc_b64_block24(f1, shuf4, odd, mask2, mullo, mask1, c51, c26, c13, lut), mut output, 32u64)
+        for t: u64 in 0u64..3u64 {
+            let p: u64 = 48u64 + t * 3u64
+            let q: u64 = 64u64 + t * 4u64
+            let n: u32 = (input[p].to_u32() << 16u32) | (input[p + 1u64].to_u32() << 8u32) | input[p + 2u64].to_u32()
+            output[q] = BUILTIN_SYMS[sym_base + (n >> 18u32).to_u64()]
+            output[q + 1u64] = BUILTIN_SYMS[sym_base + ((n >> 12u32) & 63u32).to_u64()]
+            output[q + 2u64] = BUILTIN_SYMS[sym_base + ((n >> 6u32) & 63u32).to_u64()]
+            output[q + 3u64] = BUILTIN_SYMS[sym_base + (n & 63u32).to_u64()]
+        }
+        output[76u64] = 13u8
+        output[77u64] = 10u8
+        si = 57u64
+        di = 78u64
+
+        // Interior 57-byte lines: both 24B halves use direct `u8x32.load` (`si - 4`, `si + 20`)
+        while len - si >= 57u64 {
+            if di <= output.len() && output.len() - di >= 78u64 {
+                let v0: simd<u8, 32> = std.simd.u8x32.load(input, si - 4u64)
+                let v1: simd<u8, 32> = std.simd.u8x32.load(input, si + 20u64)
+                std.simd.u8x32.store(enc_b64_block24(v0, shuf4, odd, mask2, mullo, mask1, c51, c26, c13, lut), mut output, di)
+                std.simd.u8x32.store(enc_b64_block24(v1, shuf4, odd, mask2, mullo, mask1, c51, c26, c13, lut), mut output, di + 32u64)
+                for t: u64 in 0u64..3u64 {
+                    let p: u64 = si + 48u64 + t * 3u64
+                    let q: u64 = di + 64u64 + t * 4u64
+                    let n: u32 = (input[p].to_u32() << 16u32) | (input[p + 1u64].to_u32() << 8u32) | input[p + 2u64].to_u32()
+                    output[q] = BUILTIN_SYMS[sym_base + (n >> 18u32).to_u64()]
+                    output[q + 1u64] = BUILTIN_SYMS[sym_base + ((n >> 12u32) & 63u32).to_u64()]
+                    output[q + 2u64] = BUILTIN_SYMS[sym_base + ((n >> 6u32) & 63u32).to_u64()]
+                    output[q + 3u64] = BUILTIN_SYMS[sym_base + (n & 63u32).to_u64()]
+                }
+                output[di + 76u64] = 13u8
+                output[di + 77u64] = 10u8
+                si += 57u64
+                di += 78u64
+            } else {
+                break
+            }
+        }
+    }
+
+    if si < len {
+        let rem: u64 = len - si
+        let olen: u64 = ((rem + 2u64) / 3u64) * 4u64
+        enc_b64_simd(input[si..len], mut output[di..di + olen], false, 61u8)
+        output[di + olen] = 13u8
+        output[di + olen + 1u64] = 10u8
+    }
+}
+
+/// Validates and decodes 76 clean Base64 characters at `input[at..at + 76]` into
+/// `output[outpos..outpos + 57]` without modifying `output` on error.
+/// Returns `true` on success, `false` if any byte is padding, ignored, or invalid.
+@inline(always)
+@overflow(wrap)
+priv fn dec_b64_line76(
+    input: [u8],
+    at: u64,
+    mut output: [u8],
+    outpos: u64,
+    hi_lut: simd<u8, 32>,
+    lo_lut: simd<u8, 32>,
+    off_lut: simd<u8, 32>,
+    spec_ch: simd<u8, 32>,
+    one: simd<u8, 32>,
+    zero: simd<u8, 32>,
+    m15: simd<u8, 32>,
+    sh4: simd<u8, 32>,
+    m0fc0: simd<u16, 16>,
+    pack: simd<u8, 32>,
+) -> bool {
+    let (o0, e0) = dec_b64_block32(std.simd.u8x32.load(input, at), hi_lut, lo_lut, off_lut, spec_ch, one, m15, sh4, m0fc0, pack)
+    let (o1, e1) = dec_b64_block32(std.simd.u8x32.load(input, at + 32u64), hi_lut, lo_lut, off_lut, spec_ch, one, m15, sh4, m0fc0, pack)
+    if ((e0 | e1) != zero).bitmask() != 0u32 {
+        return false
+    }
+    let val_off: u64 = 3328u64
+    let a0: u8 = BUILTIN_VALS[val_off + input[at + 64u64].to_u64()]
+    let a1: u8 = BUILTIN_VALS[val_off + input[at + 65u64].to_u64()]
+    let a2: u8 = BUILTIN_VALS[val_off + input[at + 66u64].to_u64()]
+    let a3: u8 = BUILTIN_VALS[val_off + input[at + 67u64].to_u64()]
+    let b0: u8 = BUILTIN_VALS[val_off + input[at + 68u64].to_u64()]
+    let b1: u8 = BUILTIN_VALS[val_off + input[at + 69u64].to_u64()]
+    let b2: u8 = BUILTIN_VALS[val_off + input[at + 70u64].to_u64()]
+    let b3: u8 = BUILTIN_VALS[val_off + input[at + 71u64].to_u64()]
+    let c0: u8 = BUILTIN_VALS[val_off + input[at + 72u64].to_u64()]
+    let c1: u8 = BUILTIN_VALS[val_off + input[at + 73u64].to_u64()]
+    let c2: u8 = BUILTIN_VALS[val_off + input[at + 74u64].to_u64()]
+    let c3: u8 = BUILTIN_VALS[val_off + input[at + 75u64].to_u64()]
+    if (a0 | a1 | a2 | a3 | b0 | b1 | b2 | b3 | c0 | c1 | c2 | c3) >= 64u8 {
+        return false
+    }
+    let (lo0, hi0) = u8x32_split(o0)
+    let (lo1, hi1) = u8x32_split(o1)
+    std.simd.u8x16.store(lo0, mut output, outpos)
+    std.simd.u8x16.store(hi0, mut output, outpos + 12u64)
+    std.simd.u8x16.store(lo1, mut output, outpos + 24u64)
+    std.simd.u8x16.store(hi1, mut output, outpos + 36u64)
+    output[outpos + 48u64] = (a0 << 2u8) | (a1 >> 4u8)
+    output[outpos + 49u64] = (a1 << 4u8) | (a2 >> 2u8)
+    output[outpos + 50u64] = (a2 << 6u8) | a3
+    output[outpos + 51u64] = (b0 << 2u8) | (b1 >> 4u8)
+    output[outpos + 52u64] = (b1 << 4u8) | (b2 >> 2u8)
+    output[outpos + 53u64] = (b2 << 6u8) | b3
+    output[outpos + 54u64] = (c0 << 2u8) | (c1 >> 4u8)
+    output[outpos + 55u64] = (c1 << 4u8) | (c2 >> 2u8)
+    output[outpos + 56u64] = (c2 << 6u8) | c3
+    true
+}
+
+/// Fast SIMD prefix decoder for `BASE64_MIME` and `BASE64_MIME_PERMISSIVE`:
+/// consumes full 76-char + `\r\n` lines while preserving the exact `(inpos, outpos)`
+/// boundary invariant of `decode_wrap_mut` before handing any remainder to the general
+/// `decode_wrap_mut` engine.
+@overflow(wrap)
+priv fn dec_b64_mime_simd_prefix(input: [u8], mut output: [u8]) -> (u64, u64) {
+    let n: u64 = input.len()
+    if n < 76u64 || output.len() < 57u64 {
+        return (0u64, 0u64)
+    }
+    let hi_lut: simd<u8, 32> = std.simd.u8x32.from_array(B64_DEC_HI_STD32)
+    let lo_lut: simd<u8, 32> = std.simd.u8x32.from_array(B64_DEC_LO_STD32)
+    let off_lut: simd<u8, 32> = std.simd.u8x32.from_array(B64_DEC_OFF_STD32)
+    let spec_ch: simd<u8, 32> = std.simd.u8x32.splat(47u8)
+    let one: simd<u8, 32> = std.simd.u8x32.splat(1u8)
+    let zero: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+    let m15: simd<u8, 32> = std.simd.u8x32.splat(15u8)
+    let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8)
+    let m0fc0: simd<u16, 16> = std.simd.u16x16.splat(0x0fc0u16)
+    let pack: simd<u8, 32> = std.simd.u8x32.from_array(B64_DEC_PACK32)
+
+    if !dec_b64_line76(input, 0u64, mut output, 0u64, hi_lut, lo_lut, off_lut, spec_ch, one, zero, m15, sh4, m0fc0, pack) {
+        return (0u64, 0u64)
+    }
+    let inpos: u64 = 76u64
+    let outpos: u64 = 57u64
+
+    // Only advance past `\r\n` when the NEXT 76-char line also validates cleanly!
+    // If anything irregular or erroneous follows `\r\n`, we stop with `inpos` right
+    // BEFORE `\r\n` so `DecodePartial.read` matches upstream `decode_wrap_mut` 100%.
+    while n - inpos >= 78u64 && output.len() - outpos >= 57u64 {
+        if input[inpos] != 13u8 || input[inpos + 1u64] != 10u8 {
+            break
+        }
+        if !dec_b64_line76(input, inpos + 2u64, mut output, outpos, hi_lut, lo_lut, off_lut, spec_ch, one, zero, m15, sh4, m0fc0, pack) {
+            break
+        }
+        inpos += 78u64
+        outpos += 57u64
+    }
+    (inpos, outpos)
+}

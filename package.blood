@@ -1,0 +1,13 @@
+/// Pure Blood RFC 4648 & custom-radix binary-to-text codec library (`data_encoding`)
+/// with 100% semantic parity against `data-encoding 2.12.0` (`ia0/data-encoding`, MIT).
+/// Supports all 18 standard encodings (Hex, Base32, Base32Hex, DNSSEC, DNSCurve, Base64,
+/// Base64URL, Base64 MIME), full custom `Specification` builder for bit-widths 1..=6,
+/// streaming `Encoder`, and zero-allocation SIMD (`u8x32`/`u8x16`) fast paths.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "data_encoding"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

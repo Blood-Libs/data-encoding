@@ -1,0 +1,367 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for every `encode_mut` and
+/// `decode_mut` hot path (Hex, Base32, Base64, Base64URL, Base64 MIME, and custom
+/// `Specification`s), plus `std.Tape` property and zero-trap fuzz suites.
+namespace data_encoding
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Proofs for ALL Built-ins & Custom Specs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_hex_hot_paths() -> u64 fails { DecodePartial } {
+    let raw: [u8; 96] = [0u8; 96]
+    let i: u64 = 0u64
+    while i < 96u64 {
+        raw[i] = ((i * 41u64 + 13u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    let enc_buf: [u8; 192] = [0u8; 192]
+    let dec_buf: [u8; 96] = [0u8; 96]
+
+    // HEXLOWER
+    HEXLOWER.encode_mut(raw, mut enc_buf)
+    let n1: u64 = HEXLOWER.decode_mut(enc_buf, mut dec_buf)?
+    assert n1 == 96u64 && std.bytes.eq(dec_buf, raw)
+
+    // HEXLOWER_PERMISSIVE on mixed case
+    enc_buf[0u64] = if enc_buf[0u64] >= 97u8 { enc_buf[0u64] - 32u8 } else { enc_buf[0u64] }
+    let n2: u64 = HEXLOWER_PERMISSIVE.decode_mut(enc_buf, mut dec_buf)?
+    assert n2 == 96u64 && std.bytes.eq(dec_buf, raw)
+
+    // HEXUPPER & HEXUPPER_PERMISSIVE
+    HEXUPPER.encode_mut(raw, mut enc_buf)
+    let n3: u64 = HEXUPPER.decode_mut(enc_buf, mut dec_buf)?
+    assert n3 == 96u64 && std.bytes.eq(dec_buf, raw)
+    let n4: u64 = HEXUPPER_PERMISSIVE.decode_mut(enc_buf, mut dec_buf)?
+    assert n4 == 96u64 && std.bytes.eq(dec_buf, raw)
+
+    // Error path: 0 heap allocations
+    enc_buf[71u64] = 33u8
+    let e: Result<u64, DecodePartial> = try HEXUPPER.decode_mut(enc_buf, mut dec_buf)
+    assert e == .Err(DecodePartial { read: 70u64, written: 35u64, error: DecodeError { position: 71u64, kind: .Symbol } })
+    n1 + n2 + n3 + n4
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_base32_hot_paths() -> u64 fails { DecodePartial } {
+    let raw: [u8; 83] = [0u8; 83]
+    let i: u64 = 0u64
+    while i < 83u64 {
+        raw[i] = ((i * 59u64 + 7u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    let enc_pad: [u8; 136] = [0u8; 136]
+    let enc_np: [u8; 133] = [0u8; 133]
+    let dec_pad: [u8; 85] = [0u8; 85]
+    let dec_np: [u8; 83] = [0u8; 83]
+
+    // BASE32 (padded)
+    BASE32.encode_mut(raw, mut enc_pad)
+    let n1: u64 = BASE32.decode_mut(enc_pad, mut dec_pad)?
+    assert n1 == 83u64 && std.bytes.eq(dec_pad[0u64..83u64], raw)
+
+    // BASE32_NOPAD, BASE32_NOPAD_NOCASE, BASE32_NOPAD_VISUAL
+    BASE32_NOPAD.encode_mut(raw, mut enc_np)
+    let n2: u64 = BASE32_NOPAD.decode_mut(enc_np, mut dec_np)?
+    assert n2 == 83u64 && std.bytes.eq(dec_np, raw)
+    let n3: u64 = BASE32_NOPAD_NOCASE.decode_mut(enc_np, mut dec_np)?
+    assert n3 == 83u64 && std.bytes.eq(dec_np, raw)
+    let n4: u64 = BASE32_NOPAD_VISUAL.decode_mut(enc_np, mut dec_np)?
+    assert n4 == 83u64 && std.bytes.eq(dec_np, raw)
+
+    // BASE32HEX & BASE32HEX_NOPAD
+    BASE32HEX.encode_mut(raw, mut enc_pad)
+    let n5: u64 = BASE32HEX.decode_mut(enc_pad, mut dec_pad)?
+    assert n5 == 83u64 && std.bytes.eq(dec_pad[0u64..83u64], raw)
+    BASE32HEX_NOPAD.encode_mut(raw, mut enc_np)
+    let n6: u64 = BASE32HEX_NOPAD.decode_mut(enc_np, mut dec_np)?
+    assert n6 == 83u64 && std.bytes.eq(dec_np, raw)
+
+    // BASE32_DNSSEC & BASE32_DNSCURVE
+    BASE32_DNSSEC.encode_mut(raw, mut enc_np)
+    let n7: u64 = BASE32_DNSSEC.decode_mut(enc_np, mut dec_np)?
+    assert n7 == 83u64 && std.bytes.eq(dec_np, raw)
+    BASE32_DNSCURVE.encode_mut(raw, mut enc_np)
+    let n8: u64 = BASE32_DNSCURVE.decode_mut(enc_np, mut dec_np)?
+    assert n8 == 83u64 && std.bytes.eq(dec_np, raw)
+
+    // Error paths: Padding & Symbol allocate 0 bytes
+    let bad_pad: [u8; 8] = [65u8, 61u8, 61u8, 61u8, 61u8, 61u8, 61u8, 61u8]
+    let out5: [u8; 5] = [0u8; 5]
+    assert (try BASE32.decode_mut(bad_pad, mut out5)) == .Err(DecodePartial {
+        read: 0u64, written: 0u64, error: DecodeError { position: 1u64, kind: .Padding },
+    })
+    n1 + n2 + n3 + n4 + n5 + n6 + n7 + n8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_base64_and_mime_hot_paths() -> u64 fails { DecodePartial } {
+    let raw: [u8; 130] = [0u8; 130]
+    let i: u64 = 0u64
+    while i < 130u64 {
+        raw[i] = ((i * 71u64 + 5u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    let enc_pad: [u8; 176] = [0u8; 176]
+    let enc_np: [u8; 174] = [0u8; 174]
+    let enc_mime: [u8; 182] = [0u8; 182]
+    let dec_pad: [u8; 132] = [0u8; 132]
+    let dec_np: [u8; 130] = [0u8; 130]
+    let dec_mime: [u8; 135] = [0u8; 135]
+
+    // BASE64 & BASE64_NOPAD
+    BASE64.encode_mut(raw, mut enc_pad)
+    let n1: u64 = BASE64.decode_mut(enc_pad, mut dec_pad)?
+    assert n1 == 130u64 && std.bytes.eq(dec_pad[0u64..130u64], raw)
+    BASE64_NOPAD.encode_mut(raw, mut enc_np)
+    let n2: u64 = BASE64_NOPAD.decode_mut(enc_np, mut dec_np)?
+    assert n2 == 130u64 && std.bytes.eq(dec_np, raw)
+
+    // BASE64URL & BASE64URL_NOPAD
+    BASE64URL.encode_mut(raw, mut enc_pad)
+    let n3: u64 = BASE64URL.decode_mut(enc_pad, mut dec_pad)?
+    assert n3 == 130u64 && std.bytes.eq(dec_pad[0u64..130u64], raw)
+    BASE64URL_NOPAD.encode_mut(raw, mut enc_np)
+    let n4: u64 = BASE64URL_NOPAD.decode_mut(enc_np, mut dec_np)?
+    assert n4 == 130u64 && std.bytes.eq(dec_np, raw)
+
+    // BASE64_MIME & BASE64_MIME_PERMISSIVE
+    BASE64_MIME.encode_mut(raw, mut enc_mime)
+    let n5: u64 = BASE64_MIME.decode_mut(enc_mime, mut dec_mime)?
+    assert n5 == 130u64 && std.bytes.eq(dec_mime[0u64..130u64], raw)
+    BASE64_MIME_PERMISSIVE.encode_mut(raw, mut enc_mime)
+    let n6: u64 = BASE64_MIME_PERMISSIVE.decode_mut(enc_mime, mut dec_mime)?
+    assert n6 == 130u64 && std.bytes.eq(dec_mime[0u64..130u64], raw)
+
+    // Error paths: Trailing & Length allocate 0 bytes
+    let bad_trail: [u8; 4] = [65u8, 65u8, 66u8, 61u8] // "AAB="
+    let out3: [u8; 3] = [0u8; 3]
+    assert (try BASE64.decode_mut(bad_trail, mut out3)) == .Err(DecodePartial {
+        read: 0u64, written: 0u64, error: DecodeError { position: 2u64, kind: .Trailing },
+    })
+    let bad_mime_len: [u8; 7] = [65u8, 65u8, 65u8, 65u8, 13u8, 10u8, 33u8] // "AAAA\r\n!"
+    assert (try BASE64_MIME.decode_mut(bad_mime_len, mut out3)) == .Err(DecodePartial {
+        read: 6u64, written: 3u64, error: DecodeError { position: 6u64, kind: .Length },
+    })
+    n1 + n2 + n3 + n4 + n5 + n6
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_custom_specifications(
+    bin_enc: Encoding,
+    b4_enc: Encoding,
+    oct_pad_enc: Encoding,
+    hex_ign_enc: Encoding,
+    b32_lsb_enc: Encoding,
+    b64_wrap_enc: Encoding,
+) -> u64 fails { DecodePartial, DecodeError } {
+    let raw: [u8; 25] = [0u8; 25]
+    let i: u64 = 0u64
+    while i < 25u64 {
+        raw[i] = ((i * 23u64 + 3u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    let out_enc: [u8; 256] = [0u8; 256]
+    let out_dec: [u8; 64] = [0u8; 64]
+
+    // bit=1 (binary): 25B -> 200B
+    let l1: u64 = bin_enc.encode_len(25u64)
+    bin_enc.encode_mut(raw, mut out_enc[0u64..l1])
+    let d1: u64 = bin_enc.decode_mut(out_enc[0u64..l1], mut out_dec[0u64..25u64])?
+    assert d1 == 25u64 && std.bytes.eq(out_dec[0u64..25u64], raw)
+
+    // bit=2 (base4): 25B -> 100B
+    let l2: u64 = b4_enc.encode_len(25u64)
+    b4_enc.encode_mut(raw, mut out_enc[0u64..l2])
+    let d2: u64 = b4_enc.decode_mut(out_enc[0u64..l2], mut out_dec[0u64..25u64])?
+    assert d2 == 25u64 && std.bytes.eq(out_dec[0u64..25u64], raw)
+
+    // bit=3 (octal padded): 25B -> 72B, max decode 27B
+    let l3: u64 = oct_pad_enc.encode_len(25u64)
+    oct_pad_enc.encode_mut(raw, mut out_enc[0u64..l3])
+    let d3: u64 = oct_pad_enc.decode_mut(out_enc[0u64..l3], mut out_dec[0u64..27u64])?
+    assert d3 == 25u64 && std.bytes.eq(out_dec[0u64..25u64], raw)
+
+    // bit=4 (hex with wrap+ignore)
+    let l4: u64 = hex_ign_enc.encode_len(25u64)
+    hex_ign_enc.encode_mut(raw, mut out_enc[0u64..l4])
+    let dm4: u64 = hex_ign_enc.decode_len(l4)?
+    let d4: u64 = hex_ign_enc.decode_mut(out_enc[0u64..l4], mut out_dec[0u64..dm4])?
+    assert d4 == 25u64 && std.bytes.eq(out_dec[0u64..25u64], raw)
+
+    // bit=5 (custom LSB base32)
+    let l5: u64 = b32_lsb_enc.encode_len(25u64)
+    b32_lsb_enc.encode_mut(raw, mut out_enc[0u64..l5])
+    let d5: u64 = b32_lsb_enc.decode_mut(out_enc[0u64..l5], mut out_dec[0u64..25u64])?
+    assert d5 == 25u64 && std.bytes.eq(out_dec[0u64..25u64], raw)
+
+    // bit=6 (custom wrapped base64)
+    let l6: u64 = b64_wrap_enc.encode_len(25u64)
+    b64_wrap_enc.encode_mut(raw, mut out_enc[0u64..l6])
+    let dm6: u64 = b64_wrap_enc.decode_len(l6)?
+    let d6: u64 = b64_wrap_enc.decode_mut(out_enc[0u64..l6], mut out_dec[0u64..dm6])?
+    assert d6 == 25u64 && std.bytes.eq(out_dec[0u64..25u64], raw)
+
+    d1 + d2 + d3 + d4 + d5 + d6
+}
+
+test "budget_zero_alloc_hex_hot_paths" {
+    assert proof_zero_alloc_hex_hot_paths()? == 384u64
+}
+
+test "budget_zero_alloc_base32_hot_paths" {
+    assert proof_zero_alloc_base32_hot_paths()? == 664u64
+}
+
+test "budget_zero_alloc_base64_and_mime_hot_paths" {
+    assert proof_zero_alloc_base64_and_mime_hot_paths()? == 780u64
+}
+
+test "budget_zero_alloc_custom_specifications" {
+    let s1: Specification = Specification.new()
+    s1.symbols = "01"
+    let bin_enc: Encoding = s1.encoding()?
+
+    let s2: Specification = Specification.new()
+    s2.symbols = "ACGT"
+    let b4_enc: Encoding = s2.encoding()?
+
+    let s3: Specification = Specification.new()
+    s3.symbols = "01234567"
+    s3.padding = .Some(61u8)
+    let oct_pad_enc: Encoding = s3.encoding()?
+
+    let s4: Specification = HEXLOWER.specification()
+    s4.wrap.width = 8u64
+    s4.wrap.separator = "-"
+    let hex_ign_enc: Encoding = s4.encoding()?
+
+    let s5: Specification = Specification.new()
+    s5.symbols = "abcdefghijklmnopqrstuvwxyz234567"
+    s5.bit_order = .LeastSignificantFirst
+    let b32_lsb_enc: Encoding = s5.encoding()?
+
+    let s6: Specification = BASE64.specification()
+    s6.wrap.width = 16u64
+    s6.wrap.separator = "\n"
+    let b64_wrap_enc: Encoding = s6.encoding()?
+
+    assert proof_zero_alloc_custom_specifications(
+        bin_enc, b4_enc, oct_pad_enc, hex_ign_enc, b32_lsb_enc, b64_wrap_enc,
+    )? == 150u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property & Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+priv fn tape_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let v: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    v
+}
+
+test "property_simd_equals_general_and_roundtrip_all_builtins" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let list: Vec<Encoding> = all_builtins()
+    let enc: Encoding = list[t.pick(list.len())].clone()
+    let data: Vec<u8> = tape_bytes(mut t, 260u64)
+    assert_roundtrip_and_general_parity(enc, data.view_of())
+}
+
+test "property_mutated_encoded_simd_equals_general_decode_partial" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let list: Vec<Encoding> = all_builtins()
+    let enc: Encoding = list[t.pick(list.len())].clone()
+    let data: Vec<u8> = tape_bytes(mut t, 180u64)
+    let encoded: str = enc.encode(data.view_of())
+    let raw: Vec<u8> = std.bytes.of_str(encoded)
+
+    if !raw.is_empty() {
+        let muts: u64 = 1u64 + t.pick(3u64)
+        let m: u64 = 0u64
+        while m < muts {
+            let idx: u64 = t.pick(raw.len())
+            let choice: u64 = t.pick(6u64)
+            let repl: u8 = match choice {
+                0u64 => 61u8,  // '='
+                1u64 => 13u8,  // '\r'
+                2u64 => 10u8,  // '\n'
+                3u64 => 33u8,  // '!'
+                4u64 => 0xFFu8,
+                _ => t.pick(128u64).to_u8(),
+            }
+            raw[idx] = repl
+            m += 1u64
+        }
+    }
+    let cut: u64 = t.pick(raw.len() + 1u64)
+    assert_decode_mut_parity(enc, raw.view_of()[0u64..cut])
+}
+
+test "property_custom_spec_bit_widths_1_to_6_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alphas: [str; 6] = [
+        "01",
+        "0123",
+        "01234567",
+        "0123456789abcdef",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+    ]
+    let bi: u64 = t.pick(6u64)
+    let bit: u64 = bi + 1u64
+    let spec: Specification = Specification.new()
+    spec.symbols = alphas[bi].clone()
+    spec.bit_order = if t.pick(2u64) == 0u64 { .MostSignificantFirst } else { .LeastSignificantFirst }
+    spec.check_trailing_bits = t.pick(2u64) == 0u64
+    if (8u64 % bit) != 0u64 && t.pick(2u64) == 0u64 {
+        spec.padding = .Some(61u8)
+    }
+    if t.pick(2u64) == 0u64 {
+        let db: u64 = dec_block_len(bit)
+        spec.wrap.width = db * (1u64 + t.pick(8u64))
+        spec.wrap.separator = if t.pick(2u64) == 0u64 { "\n" } else { "\r\n" }
+    }
+    let enc: Encoding = spec.encoding()?
+    assert enc.specification().encoding()? == enc
+    let data: Vec<u8> = tape_bytes(mut t, 96u64)
+    assert_roundtrip_and_general_parity(enc, data.view_of())
+}
+
+test "fuzz_arbitrary_bytes_zero_traps_all_builtins" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(140u64)
+    let raw: Vec<u8> = Vec.with_capacity(len)
+    let pool: [u8; 20] = [
+        48u8, 57u8, 65u8, 70u8, 90u8, 97u8, 102u8, 122u8,
+        43u8, 45u8, 47u8, 95u8, 61u8, 13u8, 10u8, 32u8,
+        33u8, 0u8, 127u8, 255u8,
+    ]
+    let i: u64 = 0u64
+    while i < len {
+        let b: u8 = if t.pick(3u64) == 0u64 {
+            t.pick(256u64).to_u8()
+        } else {
+            pool[t.pick(20u64)]
+        }
+        raw.push(b)
+        i += 1u64
+    }
+    let sl: [u8] = raw.view_of()
+    let list: Vec<Encoding> = all_builtins()
+    let ei: u64 = t.pick(list.len())
+    let enc: Encoding = list[ei].clone()
+    let _ = try enc.decode(sl)
+    assert_decode_mut_parity(enc, sl)
+    // Also test a second builtin on the exact same arbitrary slice
+    let enc2: Encoding = list[(ei + 7u64) % list.len()].clone()
+    let _ = try enc2.decode(sl)
+    assert_decode_mut_parity(enc2, sl)
+    assert sl.len() == len
+}

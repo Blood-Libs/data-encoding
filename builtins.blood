@@ -1,0 +1,285 @@
+/// Predefined RFC 4648, RFC 5155, RFC 2045, and DNSCurve built-in encodings
+/// matching all 18 constants in `data-encoding 2.12.0`.
+///
+/// All built-in `Encoding` constants are 16-byte zero-allocation handles backed
+/// by compact compile-time lookup tables in `.rodata`.
+namespace data_encoding
+
+// ---------------------------------------------------------------------------
+// Built-in IDs (1..=18)
+// ---------------------------------------------------------------------------
+
+priv const BUILTIN_COUNT: u8 = 18u8
+
+priv const ID_HEXLOWER: u8 = 1u8
+priv const ID_HEXLOWER_PERMISSIVE: u8 = 2u8
+priv const ID_HEXUPPER: u8 = 3u8
+priv const ID_HEXUPPER_PERMISSIVE: u8 = 4u8
+priv const ID_BASE32: u8 = 5u8
+priv const ID_BASE32_NOPAD: u8 = 6u8
+priv const ID_BASE32_NOPAD_NOCASE: u8 = 7u8
+priv const ID_BASE32_NOPAD_VISUAL: u8 = 8u8
+priv const ID_BASE32HEX: u8 = 9u8
+priv const ID_BASE32HEX_NOPAD: u8 = 10u8
+priv const ID_BASE32_DNSSEC: u8 = 11u8
+priv const ID_BASE32_DNSCURVE: u8 = 12u8
+priv const ID_BASE64: u8 = 13u8
+priv const ID_BASE64_NOPAD: u8 = 14u8
+priv const ID_BASE64_MIME: u8 = 15u8
+priv const ID_BASE64_MIME_PERMISSIVE: u8 = 16u8
+priv const ID_BASE64URL: u8 = 17u8
+priv const ID_BASE64URL_NOPAD: u8 = 18u8
+
+// ---------------------------------------------------------------------------
+// Public Built-in Encoding Constants (18 total, matching `data-encoding 2.12.0`)
+// ---------------------------------------------------------------------------
+
+/// Lowercase hexadecimal (`0-9`, `a-f`), strict canonical decoding.
+pub const HEXLOWER: Encoding = Encoding { repr: .Builtin { id: ID_HEXLOWER } }
+
+/// Lowercase hexadecimal with case-insensitive decoding.
+pub const HEXLOWER_PERMISSIVE: Encoding = Encoding { repr: .Builtin { id: ID_HEXLOWER_PERMISSIVE } }
+
+/// Uppercase hexadecimal (`0-9`, `A-F`, RFC 4648 §8), strict canonical decoding.
+pub const HEXUPPER: Encoding = Encoding { repr: .Builtin { id: ID_HEXUPPER } }
+
+/// Uppercase hexadecimal with case-insensitive decoding.
+pub const HEXUPPER_PERMISSIVE: Encoding = Encoding { repr: .Builtin { id: ID_HEXUPPER_PERMISSIVE } }
+
+/// Padded RFC 4648 §6 Base32 (`A-Z`, `2-7`, `'='` padding).
+pub const BASE32: Encoding = Encoding { repr: .Builtin { id: ID_BASE32 } }
+
+/// Unpadded RFC 4648 Base32 (`A-Z`, `2-7`).
+pub const BASE32_NOPAD: Encoding = Encoding { repr: .Builtin { id: ID_BASE32_NOPAD } }
+
+/// Unpadded Base32 with case-insensitive decoding (`a-z` -> `A-Z`).
+pub const BASE32_NOPAD_NOCASE: Encoding = Encoding { repr: .Builtin { id: ID_BASE32_NOPAD_NOCASE } }
+
+/// Unpadded Base32 with visual error correction during decoding (`01l8` -> `OIIB`).
+pub const BASE32_NOPAD_VISUAL: Encoding = Encoding { repr: .Builtin { id: ID_BASE32_NOPAD_VISUAL } }
+
+/// Padded RFC 4648 §7 Base32hex (`0-9`, `A-V`, `'='` padding).
+pub const BASE32HEX: Encoding = Encoding { repr: .Builtin { id: ID_BASE32HEX } }
+
+/// Unpadded RFC 4648 Base32hex (`0-9`, `A-V`).
+pub const BASE32HEX_NOPAD: Encoding = Encoding { repr: .Builtin { id: ID_BASE32HEX_NOPAD } }
+
+/// RFC 5155 DNSSEC Base32 (`0-9`, `a-v`, unpadded, case-insensitive decoding).
+pub const BASE32_DNSSEC: Encoding = Encoding { repr: .Builtin { id: ID_BASE32_DNSSEC } }
+
+/// DNSCurve Base32 (`0-9`, `bcdfghjklmnpqrstuvwxyz`, LSB-first, unpadded, case-insensitive).
+pub const BASE32_DNSCURVE: Encoding = Encoding { repr: .Builtin { id: ID_BASE32_DNSCURVE } }
+
+/// Padded RFC 4648 §4 Base64 (`A-Za-z0-9+/`, `'='` padding).
+pub const BASE64: Encoding = Encoding { repr: .Builtin { id: ID_BASE64 } }
+
+/// Unpadded RFC 4648 Base64 (`A-Za-z0-9+/`).
+pub const BASE64_NOPAD: Encoding = Encoding { repr: .Builtin { id: ID_BASE64_NOPAD } }
+
+/// MIME RFC 2045-like Base64 (76-char `\r\n` wrapping, `'='` padding, trailing bits checked).
+pub const BASE64_MIME: Encoding = Encoding { repr: .Builtin { id: ID_BASE64_MIME } }
+
+/// MIME RFC 2045-like Base64 (76-char `\r\n` wrapping, `'='` padding, trailing bits ignored).
+pub const BASE64_MIME_PERMISSIVE: Encoding = Encoding { repr: .Builtin { id: ID_BASE64_MIME_PERMISSIVE } }
+
+/// Padded RFC 4648 §5 Base64url (`A-Za-z0-9-_`, `'='` padding).
+pub const BASE64URL: Encoding = Encoding { repr: .Builtin { id: ID_BASE64URL } }
+
+/// Unpadded RFC 4648 Base64url (`A-Za-z0-9-_`).
+pub const BASE64URL_NOPAD: Encoding = Encoding { repr: .Builtin { id: ID_BASE64URL_NOPAD } }
+
+// ---------------------------------------------------------------------------
+// Compact Compile-Time Metadata & Tables (Zero Heap Allocation)
+// ---------------------------------------------------------------------------
+
+// Flags = bit | (msb ? 0x08 : 0) | (ctb ? 0x10 : 0) | (has_ignore ? 0x20 : 0)
+// 4-bit MSB CTB = 4 | 8 | 16 = 28
+// 5-bit MSB CTB = 5 | 8 | 16 = 29
+// 5-bit LSB CTB = 5 | 0 | 16 = 21
+// 6-bit MSB CTB = 6 | 8 | 16 = 30
+// 6-bit MSB CTB IGN = 6 | 8 | 16 | 32 = 62
+// 6-bit MSB !CTB IGN = 6 | 8 | 0 | 32 = 46
+priv const BUILTIN_FLAGS: [u8; 19] = [
+    0u8,
+    28u8, 28u8, 28u8, 28u8,
+    29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 21u8,
+    30u8, 30u8, 62u8, 46u8, 30u8, 30u8,
+]
+
+priv const BUILTIN_PAD: [u8; 19] = [
+    128u8,
+    128u8, 128u8, 128u8, 128u8,
+    61u8, 128u8, 128u8, 128u8, 61u8, 128u8, 128u8, 128u8,
+    61u8, 128u8, 61u8, 61u8, 61u8, 128u8,
+]
+
+priv const BUILTIN_WRAP_WIDTH: [u8; 19] = [
+    0u8,
+    0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 76u8, 76u8, 0u8, 0u8,
+]
+
+priv const BUILTIN_WRAP_SEP_LEN: [u8; 19] = [
+    0u8,
+    0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 2u8, 2u8, 0u8, 0u8,
+]
+
+/// Packed distinct symbol alphabets (288 bytes total):
+///   0..16   : HEXLOWER ("0123456789abcdef")
+///  16..32   : HEXUPPER ("0123456789ABCDEF")
+///  32..64   : BASE32 ("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+///  64..96   : BASE32HEX ("0123456789ABCDEFGHIJKLMNOPQRSTUV")
+///  96..128  : BASE32_DNSSEC ("0123456789abcdefghijklmnopqrstuv")
+/// 128..160  : BASE32_DNSCURVE ("0123456789bcdfghjklmnpqrstuvwxyz")
+/// 160..224  : BASE64 ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+/// 224..288  : BASE64URL ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+priv const BUILTIN_SYMS: [u8; 288] = [
+    // 0..16: HEXLOWER
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    // 16..32: HEXUPPER
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+    // 32..64: BASE32
+    65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 75u8, 76u8, 77u8, 78u8, 79u8, 80u8,
+    81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    // 64..96: BASE32HEX
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+    71u8, 72u8, 73u8, 74u8, 75u8, 76u8, 77u8, 78u8, 79u8, 80u8, 81u8, 82u8, 83u8, 84u8, 85u8, 86u8,
+    // 96..128: BASE32_DNSSEC
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    103u8, 104u8, 105u8, 106u8, 107u8, 108u8, 109u8, 110u8, 111u8, 112u8, 113u8, 114u8, 115u8, 116u8, 117u8, 118u8,
+    // 128..160: BASE32_DNSCURVE
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 98u8, 99u8, 100u8, 102u8, 103u8, 104u8,
+    106u8, 107u8, 108u8, 109u8, 110u8, 112u8, 113u8, 114u8, 115u8, 116u8, 117u8, 118u8, 119u8, 120u8, 121u8, 122u8,
+    // 160..224: BASE64
+    65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 75u8, 76u8, 77u8, 78u8, 79u8, 80u8,
+    81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    103u8, 104u8, 105u8, 106u8, 107u8, 108u8, 109u8, 110u8, 111u8, 112u8, 113u8, 114u8, 115u8, 116u8, 117u8, 118u8,
+    119u8, 120u8, 121u8, 122u8, 48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 43u8, 47u8,
+    // 224..288: BASE64URL
+    65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 75u8, 76u8, 77u8, 78u8, 79u8, 80u8,
+    81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    103u8, 104u8, 105u8, 106u8, 107u8, 108u8, 109u8, 110u8, 111u8, 112u8, 113u8, 114u8, 115u8, 116u8, 117u8, 118u8,
+    119u8, 120u8, 121u8, 122u8, 48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 45u8, 95u8,
+]
+
+priv const BUILTIN_SYM_OFF: [u64; 19] = [
+    0u64,
+    0u64, 0u64, 16u64, 16u64,
+    32u64, 32u64, 32u64, 32u64, 64u64, 64u64, 96u64, 128u64,
+    160u64, 160u64, 160u64, 160u64, 224u64, 224u64,
+]
+
+/// Offsets into `BUILTIN_VALS` (16 distinct 256-byte decode LUTs = 4096 bytes):
+///  0 (0):    HEXLOWER
+///  1 (256):  HEX_PERMISSIVE (HEXLOWER_PERMISSIVE & HEXUPPER_PERMISSIVE)
+///  2 (512):  HEXUPPER
+///  3 (768):  BASE32
+///  4 (1024): BASE32_NOPAD
+///  5 (1280): BASE32_NOPAD_NOCASE
+///  6 (1536): BASE32_NOPAD_VISUAL
+///  7 (1792): BASE32HEX
+///  8 (2048): BASE32HEX_NOPAD
+///  9 (2304): BASE32_DNSSEC
+/// 10 (2560): BASE32_DNSCURVE
+/// 11 (2816): BASE64
+/// 12 (3072): BASE64_NOPAD
+/// 13 (3328): BASE64_MIME (BASE64_MIME & BASE64_MIME_PERMISSIVE)
+/// 14 (3584): BASE64URL
+/// 15 (3840): BASE64URL_NOPAD
+priv const BUILTIN_VAL_OFF: [u64; 19] = [
+    0u64,
+    0u64, 256u64, 512u64, 256u64,
+    768u64, 1024u64, 1280u64, 1536u64, 1792u64, 2048u64, 2304u64, 2560u64,
+    2816u64, 3072u64, 3328u64, 3328u64, 3584u64, 3840u64,
+]
+
+priv fn fill_sym_vals(mut vals: [u8; 4096], val_off: u64, sym_off: u64, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        vals[val_off + BUILTIN_SYMS[sym_off + i].to_u64()] = i.to_u8()
+        i += 1u64
+    }
+}
+
+priv fn make_builtin_vals() -> [u8; 4096] {
+    let t: [u8; 4096] = [VAL_INVALID; 4096]
+
+    // 0: HEXLOWER (0-9, a-f)
+    fill_sym_vals(mut t, 0u64, 0u64, 16u64)
+
+    // 1: HEX_PERMISSIVE (0-9, a-f, A-F)
+    fill_sym_vals(mut t, 256u64, 0u64, 16u64)
+    fill_sym_vals(mut t, 256u64, 16u64, 16u64)
+
+    // 2: HEXUPPER (0-9, A-F)
+    fill_sym_vals(mut t, 512u64, 16u64, 16u64)
+
+    // 3: BASE32 (A-Z, 2-7, '='=PAD)
+    fill_sym_vals(mut t, 768u64, 32u64, 32u64)
+    t[768u64 + 61u64] = VAL_PADDING
+
+    // 4: BASE32_NOPAD (A-Z, 2-7)
+    fill_sym_vals(mut t, 1024u64, 32u64, 32u64)
+
+    // 5: BASE32_NOPAD_NOCASE (A-Z, a-z, 2-7)
+    fill_sym_vals(mut t, 1280u64, 32u64, 32u64)
+    let k: u64 = 0u64
+    while k < 26u64 {
+        t[1280u64 + 97u64 + k] = k.to_u8()
+        k += 1u64
+    }
+
+    // 6: BASE32_NOPAD_VISUAL (A-Z, 2-7, 0->O(14), 1->I(8), l->I(8), 8->B(1))
+    fill_sym_vals(mut t, 1536u64, 32u64, 32u64)
+    t[1536u64 + 48u64] = 14u8  // '0' -> 'O'
+    t[1536u64 + 49u64] = 8u8   // '1' -> 'I'
+    t[1536u64 + 108u64] = 8u8  // 'l' -> 'I'
+    t[1536u64 + 56u64] = 1u8   // '8' -> 'B'
+
+    // 7: BASE32HEX (0-9, A-V, '='=PAD)
+    fill_sym_vals(mut t, 1792u64, 64u64, 32u64)
+    t[1792u64 + 61u64] = VAL_PADDING
+
+    // 8: BASE32HEX_NOPAD (0-9, A-V)
+    fill_sym_vals(mut t, 2048u64, 64u64, 32u64)
+
+    // 9: BASE32_DNSSEC (0-9, a-v, A-V)
+    fill_sym_vals(mut t, 2304u64, 96u64, 32u64)
+    fill_sym_vals(mut t, 2304u64, 64u64, 32u64)
+
+    // 10: BASE32_DNSCURVE (0-9, b-z/B-Z without aeio)
+    fill_sym_vals(mut t, 2560u64, 128u64, 32u64)
+    let d: u64 = 10u64
+    while d < 32u64 {
+        let lower_ch: u8 = BUILTIN_SYMS[128u64 + d]
+        t[2560u64 + (lower_ch - 32u8).to_u64()] = d.to_u8()
+        d += 1u64
+    }
+
+    // 11: BASE64 (A-Za-z0-9+/, '='=PAD)
+    fill_sym_vals(mut t, 2816u64, 160u64, 64u64)
+    t[2816u64 + 61u64] = VAL_PADDING
+
+    // 12: BASE64_NOPAD (A-Za-z0-9+/)
+    fill_sym_vals(mut t, 3072u64, 160u64, 64u64)
+
+    // 13: BASE64_MIME & BASE64_MIME_PERMISSIVE (A-Za-z0-9+/, '='=PAD, '\r' & '\n' = IGNORE)
+    fill_sym_vals(mut t, 3328u64, 160u64, 64u64)
+    t[3328u64 + 61u64] = VAL_PADDING
+    t[3328u64 + 10u64] = VAL_IGNORE
+    t[3328u64 + 13u64] = VAL_IGNORE
+
+    // 14: BASE64URL (A-Za-z0-9-_, '='=PAD)
+    fill_sym_vals(mut t, 3584u64, 224u64, 64u64)
+    t[3584u64 + 61u64] = VAL_PADDING
+
+    // 15: BASE64URL_NOPAD (A-Za-z0-9-_)
+    fill_sym_vals(mut t, 3840u64, 224u64, 64u64)
+
+    t
+}
+
+priv const BUILTIN_VALS: [u8; 4096] = make_builtin_vals()
