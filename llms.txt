@@ -1,0 +1,25 @@
+# data-encoding (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep RFC 4648 (Hex, Base32, Base64, Base64URL, MIME) & custom-radix Specification codec: u8x32 SIMD fast paths, all 18 built-ins, @budget(max_heap_allocs: 0) & data-encoding 2.12.0 parity
+
+- Version: v0.1.0
+- Package name: data_encoding
+- Install: `blood pkg add github:Blood-Libs/data-encoding@v0.1.0 --name data_encoding`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Math, DSP & Stats
+- Repository: https://github.com/Blood-Libs/data-encoding
+- Docs: https://blood-libs.github.io/data-encoding/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.494 ms vs Rust 0.615 ms (1.24x Rust/Blood)
+- WASM32: Blood 0.572 ms vs Rust 0.791 ms
+- Native ELF: Blood 205.5 KiB vs Rust 380.7 KiB (-46%)
+- Peak RSS: Blood 1860 KiB vs Rust 2448 KiB (-24%)
+
+## Modules (4 source files, 4788 LOC, 0 pub fn)
+- `builtins.blood` (285 LOC, 0 pub fn, 18 pub types)
+- `codec.blood` (862 LOC, 0 pub fn, 0 pub types)
+- `simd.blood` (1820 LOC, 0 pub fn, 0 pub types)
+- `types.blood` (636 LOC, 0 pub fn, 11 pub types)
