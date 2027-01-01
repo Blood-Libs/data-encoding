@@ -1,8 +1,18 @@
 # `data_encoding` — Pure Blood SIMD RFC 4648 & Custom-Radix Data Encoding Library
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/data-encoding@v0.1.0 --name data_encoding` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/data-encoding/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/data-encoding/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/data-encoding@v0.1.0 --name data_encoding`
+> **Docs & Benchmarks:** [blood-libs.github.io/data-encoding/](https://blood-libs.github.io/data-encoding/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Web, HTTP & Wire Protocols
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.494 ms | 0.615 ms | **Blood 1.24× faster** |
+| WASM32 `Oz` gz | 18.4 KiB | 19.3 KiB | -5% |
+| Native ELF / RSS | 205.5 KiB / 1860 KiB | 380.7 KiB / 2448 KiB | -46% ELF |
+| LLVM Tests | 23/23 passed (1.30s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, zero-allocation **RFC 4648** (Hex, Base32, Base32hex, Base64, Base64url, MIME)
 and **custom-radix (bases 2, 4, 8, 16, 32, 64)** binary-to-text codec library in pure
